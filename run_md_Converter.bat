@@ -1,16 +1,51 @@
 @echo off
 chcp 65001 >nul
-title md2doc — تبدیل مارک‌دان به Word و PDF
+cd /d "%~dp0"
+title md_Converter - Markdown to DOCX ^& PDF Converter
 
 echo ========================================================
-echo   md2doc: Markdown to DOCX ^& PDF Converter
+echo   md_Converter: Modern Graphic Engine ^& DOCX/PDF
+echo   (Vazirmatn Persian Typography ^& Mobile/Tablet Themes)
 echo ========================================================
 echo.
 
-python "%~dp0md2doc.py" %*
+set "PYTHON_CMD="
 
-if %ERRORLEVEL% NEQ 0 (
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "PYTHON_CMD=%~dp0.venv\Scripts\python.exe"
+) else if exist "%~dp0venv\Scripts\python.exe" (
+    set "PYTHON_CMD=%~dp0venv\Scripts\python.exe"
+) else (
+    where.exe py >nul 2>&1
+    if not errorlevel 1 (
+        set "PYTHON_CMD=py -3"
+    ) else (
+        where.exe python >nul 2>&1
+        if not errorlevel 1 (
+            set "PYTHON_CMD=python"
+        )
+    )
+)
+
+if "%PYTHON_CMD%"=="" (
     echo.
-    echo [خطا] اجرای تبدیل با خطا مواجه شد.
+    echo [ERROR] Python interpreter was not found on your system.
+    echo         Please install Python and make sure it is added to your PATH.
+    pause
+    exit /b 1
+)
+
+%PYTHON_CMD% "%~dp0md_Converter.py" %*
+set "EXIT_CODE=%ERRORLEVEL%"
+
+if %EXIT_CODE% NEQ 0 (
+    echo.
+    echo [ERROR] Conversion failed.
+    pause
+    exit /b %EXIT_CODE%
+)
+
+if not "%~1"=="" (
+    echo.
     pause
 )

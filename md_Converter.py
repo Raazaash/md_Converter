@@ -3,7 +3,7 @@
 """
 Markdown to Professional DOCX and PDF Converter
 Converts any Markdown (.md) file into formal A4 DOCX and vector PDF.
-Supports: Headings, Tables, Lists, Code Blocks, Blockquotes, Inlines, and Persian/Arabic RTL.
+Supports: Headings, Tables, Lists, Task Lists, Images, Code Blocks, Blockquotes, Inlines, and Persian/Arabic RTL.
 """
 
 import os
@@ -12,6 +12,7 @@ import re
 import subprocess
 import tkinter as tk
 from tkinter import filedialog, messagebox
+from PIL import Image as PILImage
 
 # Ensure console supports UTF-8 on Windows
 if sys.platform.startswith('win'):
@@ -28,25 +29,88 @@ from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.oxml import parse_xml, OxmlElement
 from docx.oxml.ns import nsdecls, qn
 
+DEFAULT_LATIN_FONT = "Calibri"
+DEFAULT_CS_FONT = "Dubai"
+
+def is_rtl_char(ch):
+    return (
+        '\u0600' <= ch <= '\u06FF' or  # Arabic / Persian
+        '\u0750' <= ch <= '\u077F' or  # Arabic Supplement
+        '\u08A0' <= ch <= '\u08FF' or  # Arabic Extended-A
+        '\uFB50' <= ch <= '\uFDFF' or  # Arabic Presentation Forms-A
+        '\uFE70' <= ch <= '\uFEFF' or  # Arabic Presentation Forms-B
+        '\u0590' <= ch <= '\u05FF' or  # Hebrew
+        ch in ('\u200C', '\u200D', '\u200E', '\u200F')
+    )
+
+def is_ltr_char(ch):
+    return (
+        'A' <= ch <= 'Z' or 
+        'a' <= ch <= 'z' or
+        '\u00C0' <= ch <= '\u024F' or
+        '\u0400' <= ch <= '\u04FF'
+    )
+
 def is_rtl_text(text):
-    for ch in text:
-        if ('\u0600' <= ch <= '\u06FF' or 
-            '\u0750' <= ch <= '\u077F' or 
-            '\uFB50' <= ch <= '\uFDFF' or 
-            '\uFE70' <= ch <= '\uFEFF'):
+    if not text:
+        return False
+        
+    # Strip markdown syntax prefixes and common neutral characters
+    clean = re.sub(r'^[#>\s*\-–\d\.\)\(\[\]\{\}\:\|\`\$]+', '', text).strip()
+    if not clean:
+        clean = text
+        
+    # First-Strong detection: find the first character with strong directionality
+    rtl_count = 0
+    ltr_count = 0
+    first_strong = None
+    
+    for ch in clean:
+        if is_rtl_char(ch):
+            rtl_count += 1
+            if first_strong is None:
+                first_strong = 'rtl'
+        elif is_ltr_char(ch):
+            ltr_count += 1
+            if first_strong is None:
+                first_strong = 'ltr'
+                
+    if first_strong == 'rtl':
+        return True
+    if first_strong == 'ltr':
+        # If first strong letter is LTR (e.g. "[NOTE] متن فارسی"), check letter ratio
+        total_letters = rtl_count + ltr_count
+        if total_letters > 0 and (rtl_count / total_letters) > 0.40:
             return True
-    return False
+        return False
+        
+    return rtl_count > 0
+
+def set_run_fonts(run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT):
+    run.font.name = latin_font
+    rPr = run._r.get_or_add_rPr()
+    rFonts = rPr.find(qn('w:rFonts'))
+    if rFonts is not None:
+        rFonts.set(qn('w:ascii'), latin_font)
+        rFonts.set(qn('w:hAnsi'), latin_font)
+        rFonts.set(qn('w:cs'), cs_font)
+    else:
+        rFonts = OxmlElement('w:rFonts')
+        rFonts.set(qn('w:ascii'), latin_font)
+        rFonts.set(qn('w:hAnsi'), latin_font)
+        rFonts.set(qn('w:cs'), cs_font)
+        rPr.append(rFonts)
 
 def apply_rtl_if_needed(paragraph, text):
     if is_rtl_text(text):
         pPr = paragraph._p.get_or_add_pPr()
         pPr.append(parse_xml(r'<w:bidi %s/>' % nsdecls('w')))
         paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        paragraph.paragraph_format.line_spacing = 1.25
         return True
     return False
 
-def add_formatted_text(paragraph, text, base_font="Times New Roman", base_size=Pt(11), is_rtl=False):
-    # Regex to tokenize markdown inline syntax
+def add_formatted_text(paragraph, text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=False):
     pattern = re.compile(
         r'(\*\*\*.*?\*\*\*|'        # Bold Italic
         r'\*\*.*?\*\*|'            # Bold
@@ -55,6 +119,7 @@ def add_formatted_text(paragraph, text, base_font="Times New Roman", base_size=P
         r'_.*?_|'                  # Italic underscore
         r'~~.*?~~|'                # Strikethrough
         r'`.*?`|'                  # Inline code
+        r'\$[^$]+?\$|'             # Inline math
         r'\[.*?\]\(.*?\))'         # Link [text](url)
     )
     
@@ -64,7 +129,7 @@ def add_formatted_text(paragraph, text, base_font="Times New Roman", base_size=P
             continue
             
         r = paragraph.add_run()
-        r.font.name = base_font
+        set_run_fonts(r, latin_font=base_font, cs_font=cs_font)
         r.font.size = base_size
         
         # Link: [text](url)
@@ -93,17 +158,43 @@ def add_formatted_text(paragraph, text, base_font="Times New Roman", base_size=P
         elif token.startswith('~~') and token.endswith('~~'):
             r.text = token[2:-2]
             r.font.strike = True
-        # Inline code
+        # Inline math: $x + y = z$
+        elif token.startswith('$') and token.endswith('$') and len(token) > 2:
+            r.text = token[1:-1]
+            r.font.name = 'Cambria Math'
+            r.italic = True
+            rPr = r._r.get_or_add_rPr()
+            rPr.append(parse_xml(r'<w:rtl %s w:val="0"/>' % nsdecls('w')))
+        # Inline code: `code`
         elif token.startswith('`') and token.endswith('`'):
             r.text = token[1:-1]
             r.font.name = 'Consolas'
             r.font.size = Pt(base_size.pt * 0.92)
             r.font.color.rgb = RGBColor(180, 40, 40)
+            rPr = r._r.get_or_add_rPr()
+            rPr.append(parse_xml(r'<w:rtl %s w:val="0"/>' % nsdecls('w')))
         else:
             r.text = token
 
+def parse_table_alignments(sep_line):
+    parts = [c.strip() for c in sep_line.strip('|').split('|')]
+    aligns = []
+    for p in parts:
+        has_left = p.startswith(':')
+        has_right = p.endswith(':')
+        if has_left and has_right:
+            aligns.append(WD_ALIGN_PARAGRAPH.CENTER)
+        elif has_right:
+            aligns.append(WD_ALIGN_PARAGRAPH.RIGHT)
+        elif has_left:
+            aligns.append(WD_ALIGN_PARAGRAPH.LEFT)
+        else:
+            aligns.append(None)
+    return aligns
+
 def parse_markdown_to_docx(md_content, output_docx_path):
     doc = docx.Document()
+    base_dir = os.path.dirname(os.path.abspath(output_docx_path))
     
     # Configure A4 page and standard formal margins
     for section in doc.sections:
@@ -126,7 +217,7 @@ def parse_markdown_to_docx(md_content, output_docx_path):
         f_run2 = f_p.add_run()
         f_run2._r.append(fld2)
         for r in f_p.runs:
-            r.font.name = "Times New Roman"
+            set_run_fonts(r, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
             r.font.size = Pt(9)
             r.font.color.rgb = RGBColor(128, 128, 128)
             
@@ -134,7 +225,6 @@ def parse_markdown_to_docx(md_content, output_docx_path):
     i = 0
     n = len(lines)
     
-    # State tracking
     in_code_block = False
     code_block_lines = []
     
@@ -145,7 +235,6 @@ def parse_markdown_to_docx(md_content, output_docx_path):
         # 1. Code Block Fence
         if stripped.startswith('```'):
             if in_code_block:
-                # End code block -> write table cell
                 in_code_block = False
                 code_text = "\n".join(code_block_lines)
                 code_block_lines = []
@@ -175,7 +264,6 @@ def parse_markdown_to_docx(md_content, output_docx_path):
                 r_c.font.name = "Consolas"
                 r_c.font.size = Pt(9.5)
                 
-                # spacer
                 sp = doc.add_paragraph()
                 sp.paragraph_format.space_before = Pt(0)
                 sp.paragraph_format.space_after = Pt(4)
@@ -214,7 +302,59 @@ def parse_markdown_to_docx(md_content, output_docx_path):
             i += 1
             continue
             
-        # 3. Headings (# H1 to ###### H6)
+        # 3. Images (![alt](path))
+        img_match = re.match(r'^\s*!\[(.*?)\]\((.*?)\)\s*$', stripped)
+        if img_match:
+            alt_text = img_match.group(1).strip()
+            img_path = img_match.group(2).strip()
+            
+            if not os.path.isabs(img_path):
+                full_img_path = os.path.normpath(os.path.join(base_dir, img_path))
+            else:
+                full_img_path = img_path
+                
+            if os.path.isfile(full_img_path):
+                p_img = doc.add_paragraph()
+                p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                p_img.paragraph_format.space_before = Pt(6)
+                p_img.paragraph_format.space_after = Pt(2)
+                
+                try:
+                    with PILImage.open(full_img_path) as im:
+                        w_px, _ = im.size
+                        dpi = im.info.get('dpi', (96, 96))[0]
+                        if not isinstance(dpi, (int, float)) or dpi <= 0:
+                            dpi = 96
+                        w_cm = (w_px / dpi) * 2.54
+                        target_width = Cm(min(w_cm, 16.0))
+                except Exception:
+                    target_width = Cm(15.0)
+                    
+                run_img = p_img.add_run()
+                run_img.add_picture(full_img_path, width=target_width)
+                
+                if alt_text:
+                    p_cap = doc.add_paragraph()
+                    p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p_cap.paragraph_format.space_before = Pt(2)
+                    p_cap.paragraph_format.space_after = Pt(6)
+                    r_cap = p_cap.add_run(alt_text)
+                    set_run_fonts(r_cap, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
+                    r_cap.italic = True
+                    r_cap.font.size = Pt(9.5)
+                    r_cap.font.color.rgb = RGBColor(120, 120, 120)
+            else:
+                print(f"    [!] Warning: Image not found: {img_path}")
+                p_err = doc.add_paragraph()
+                p_err.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                r_err = p_err.add_run(f"[Image not found: {img_path}]")
+                r_err.font.color.rgb = RGBColor(200, 50, 50)
+                r_err.italic = True
+                
+            i += 1
+            continue
+
+        # 4. Headings (# H1 to ###### H6)
         heading_match = re.match(r'^(#{1,6})\s+(.*)$', stripped)
         if heading_match:
             level = len(heading_match.group(1))
@@ -231,19 +371,18 @@ def parse_markdown_to_docx(md_content, output_docx_path):
             p.paragraph_format.space_before = spaces_before.get(level, Pt(8))
             p.paragraph_format.space_after = spaces_after.get(level, Pt(3))
             
-            # Level 1 or 2 bottom border
             if level <= 2:
                 pBdr = parse_xml(r'<w:pBdr %s><w:bottom w:val="single" w:sz="6" w:space="2" w:color="999999"/></w:pBdr>' % nsdecls('w'))
                 p._p.get_or_add_pPr().append(pBdr)
                 
-            add_formatted_text(p, heading_text, base_font="Times New Roman", base_size=sizes.get(level, Pt(11)), is_rtl=is_rtl)
+            add_formatted_text(p, heading_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=sizes.get(level, Pt(11)), is_rtl=is_rtl)
             for r in p.runs:
                 r.bold = True
                 
             i += 1
             continue
             
-        # 4. Blockquotes (> ...)
+        # 5. Blockquotes (> ...)
         if stripped.startswith('>'):
             bq_lines = []
             while i < n and lines[i].strip().startswith('>'):
@@ -271,14 +410,14 @@ def parse_markdown_to_docx(md_content, output_docx_path):
             p = cell.paragraphs[0]
             p.paragraph_format.space_before = Pt(3)
             p.paragraph_format.space_after = Pt(3)
-            p.paragraph_format.line_spacing = 1.15
+            p.paragraph_format.line_spacing = 1.2
             is_rtl = apply_rtl_if_needed(p, bq_text)
-            add_formatted_text(p, bq_text, base_font="Times New Roman", base_size=Pt(10.5), is_rtl=is_rtl)
+            add_formatted_text(p, bq_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(10.5), is_rtl=is_rtl)
             for r in p.runs:
                 r.italic = True
             continue
             
-        # 5. Tables (| col 1 | col 2 |)
+        # 6. Tables (| col 1 | col 2 |)
         if stripped.startswith('|') and stripped.endswith('|'):
             table_lines = []
             while i < n and lines[i].strip().startswith('|') and lines[i].strip().endswith('|'):
@@ -286,10 +425,11 @@ def parse_markdown_to_docx(md_content, output_docx_path):
                 i += 1
                 
             if len(table_lines) >= 2:
-                # Filter out separator row (|---|---|)
                 clean_rows = []
+                col_aligns = []
                 for tline in table_lines:
                     if re.match(r'^\|(?:\s*:?-+:?\s*\|)+$', tline):
+                        col_aligns = parse_table_alignments(tline)
                         continue
                     cols = [c.strip() for c in tline.strip('|').split('|')]
                     clean_rows.append(cols)
@@ -299,7 +439,10 @@ def parse_markdown_to_docx(md_content, output_docx_path):
                     tbl = doc.add_table(rows=len(clean_rows), cols=num_cols)
                     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
                     
-                    # Set borders and cell widths
+                    has_table_rtl = any(is_rtl_text(c) for row in clean_rows for c in row)
+                    if has_table_rtl:
+                        tbl._tbl.tblPr.append(OxmlElement('w:bidiVisual'))
+                    
                     col_width = Cm(17.0 / num_cols)
                     for r_idx, row_data in enumerate(clean_rows):
                         row = tbl.rows[r_idx]
@@ -327,244 +470,1308 @@ def parse_markdown_to_docx(md_content, output_docx_path):
                             cp = cell.paragraphs[0]
                             cp.paragraph_format.space_before = Pt(3)
                             cp.paragraph_format.space_after = Pt(3)
-                            cp.paragraph_format.line_spacing = 1.15
+                            cp.paragraph_format.line_spacing = 1.2
                             is_rtl = apply_rtl_if_needed(cp, val)
-                            if not is_rtl:
-                                cp.alignment = WD_ALIGN_PARAGRAPH.CENTER if is_header else WD_ALIGN_PARAGRAPH.LEFT
-                            add_formatted_text(cp, val, base_font="Times New Roman", base_size=Pt(10), is_rtl=is_rtl)
+                            
+                            if c_idx < len(col_aligns) and col_aligns[c_idx] is not None:
+                                cp.alignment = col_aligns[c_idx]
+                            elif is_header:
+                                cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                            elif is_rtl:
+                                cp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                            else:
+                                cp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                                
+                            add_formatted_text(cp, val, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(10), is_rtl=is_rtl)
                             if is_header:
                                 for r in cp.runs:
                                     r.bold = True
                     
-                    # Space after table
                     sp = doc.add_paragraph()
                     sp.paragraph_format.space_before = Pt(0)
                     sp.paragraph_format.space_after = Pt(4)
             continue
             
-        # 6. Unordered Lists (* item, - item)
-        list_match = re.match(r'^([*\-–])\s+(.*)$', stripped)
-        if list_match:
+        # 7. Task Lists (- [ ] or - [x])
+        task_match = re.match(r'^(\s*)[*\-–]\s+\[([ xX])\]\s+(.*)$', line)
+        if task_match:
+            indent_spaces = len(task_match.group(1).expandtabs(4))
+            indent_level = min(indent_spaces // 2, 5)
+            checked = task_match.group(2).lower() == 'x'
+            item_text = task_match.group(3).strip()
+            
             p = doc.add_paragraph()
-            p.paragraph_format.left_indent = Cm(0.7)
+            p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
             p.paragraph_format.space_before = Pt(1)
             p.paragraph_format.space_after = Pt(3)
-            p.paragraph_format.line_spacing = 1.15
+            p.paragraph_format.line_spacing = 1.2
+            
+            box_run = p.add_run("☑  " if checked else "☐  ")
+            box_run.bold = True
+            set_run_fonts(box_run, latin_font="Arial", cs_font=DEFAULT_CS_FONT)
+            box_run.font.size = Pt(11)
+            
+            is_rtl = apply_rtl_if_needed(p, item_text)
+            add_formatted_text(p, item_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
+            i += 1
+            continue
+
+        # 8. Unordered Lists (* item, - item)
+        list_match = re.match(r'^(\s*)[*\-–]\s+(.*)$', line)
+        if list_match:
+            indent_spaces = len(list_match.group(1).expandtabs(4))
+            indent_level = min(indent_spaces // 2, 5)
+            item_text = list_match.group(2).strip()
+            
+            p = doc.add_paragraph()
+            p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
+            p.paragraph_format.space_before = Pt(1)
+            p.paragraph_format.space_after = Pt(3)
+            p.paragraph_format.line_spacing = 1.2
             
             bullet_run = p.add_run("•  ")
             bullet_run.bold = True
-            bullet_run.font.name = "Times New Roman"
+            set_run_fonts(bullet_run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
             bullet_run.font.size = Pt(11)
             
-            item_text = list_match.group(2).strip()
             is_rtl = apply_rtl_if_needed(p, item_text)
-            add_formatted_text(p, item_text, base_font="Times New Roman", base_size=Pt(11), is_rtl=is_rtl)
+            add_formatted_text(p, item_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
             i += 1
             continue
             
-        # 7. Ordered Lists (1. item, 2. item)
-        num_match = re.match(r'^(\d+[\.\)])\s+(.*)$', stripped)
+        # 9. Ordered Lists (1. item, 2. item)
+        num_match = re.match(r'^(\s*)(\d+[\.\)])\s+(.*)$', line)
         if num_match:
+            indent_spaces = len(num_match.group(1).expandtabs(4))
+            indent_level = min(indent_spaces // 2, 5)
+            num_str = num_match.group(2)
+            item_text = num_match.group(3).strip()
+            
             p = doc.add_paragraph()
-            p.paragraph_format.left_indent = Cm(0.7)
+            p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
             p.paragraph_format.space_before = Pt(1)
             p.paragraph_format.space_after = Pt(3)
-            p.paragraph_format.line_spacing = 1.15
+            p.paragraph_format.line_spacing = 1.2
             
-            num_run = p.add_run(f"{num_match.group(1)} ")
+            num_run = p.add_run(f"{num_str} ")
             num_run.bold = True
-            num_run.font.name = "Times New Roman"
+            set_run_fonts(num_run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
             num_run.font.size = Pt(11)
             
-            item_text = num_match.group(2).strip()
             is_rtl = apply_rtl_if_needed(p, item_text)
-            add_formatted_text(p, item_text, base_font="Times New Roman", base_size=Pt(11), is_rtl=is_rtl)
+            add_formatted_text(p, item_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
             i += 1
             continue
             
-        # 8. Regular Paragraphs
+        # 10. Regular Paragraphs
         p = doc.add_paragraph()
         p.paragraph_format.space_before = Pt(0)
         p.paragraph_format.space_after = Pt(5)
-        p.paragraph_format.line_spacing = 1.15
+        p.paragraph_format.line_spacing = 1.2
         is_rtl = apply_rtl_if_needed(p, stripped)
         if not is_rtl:
             p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
             
-        add_formatted_text(p, stripped, base_font="Times New Roman", base_size=Pt(11), is_rtl=is_rtl)
+        add_formatted_text(p, stripped, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
         i += 1
 
     doc.save(output_docx_path)
     return True
 
 def convert_docx_to_pdf_word(docx_path, pdf_path):
-    """Try converting DOCX to PDF using native Word COM automation"""
+    """Try converting DOCX to PDF using native Word COM automation with guaranteed resource cleanup."""
+    abs_docx = os.path.abspath(docx_path)
+    abs_pdf = os.path.abspath(pdf_path)
+    
+    # Check if target PDF is locked by another process (e.g. Acrobat/PDF reader)
+    if os.path.exists(abs_pdf):
+        try:
+            with open(abs_pdf, "a"):
+                pass
+        except IOError:
+            print(f"    [!] Destination PDF is locked by another program: {os.path.basename(abs_pdf)}")
+            print("        Please close the open PDF file in your viewer and retry.")
+            return False
+
+    word = None
+    doc = None
+    co_initialized = False
+    
     try:
         import win32com.client
         import pythoncom
         pythoncom.CoInitialize()
+        co_initialized = True
+        
         word = win32com.client.Dispatch("Word.Application")
         word.Visible = False
-        doc = word.Documents.Open(os.path.abspath(docx_path))
-        doc.SaveAs(os.path.abspath(pdf_path), FileFormat=17) # 17 = wdFormatPDF
-        doc.Close()
-        word.Quit()
-        pythoncom.CoUninitialize()
+        word.DisplayAlerts = 0
+        
+        doc = word.Documents.Open(abs_docx, ReadOnly=True)
+        doc.SaveAs(abs_pdf, FileFormat=17) # 17 = wdFormatPDF
         return True
     except Exception as e:
-        print(f"[Notice] Word COM conversion failed: {e}. Trying Edge fallback...")
+        print(f"    [Notice] Word COM conversion unavailable or failed: {e}. Trying browser fallback...")
+        return False
+    finally:
+        if doc is not None:
+            try:
+                doc.Close(SaveChanges=0)
+            except Exception:
+                pass
+        if word is not None:
+            try:
+                word.Quit()
+            except Exception:
+                pass
+        if co_initialized:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+def find_headless_browser():
+    """Detects headless Chromium browsers (Edge, Chrome, Brave) across standard 64-bit/32-bit paths and PATH."""
+    candidates = [
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+        r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
+    ]
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+            
+    import shutil
+    for name in ("msedge", "chrome", "google-chrome", "chromium", "brave"):
+        p = shutil.which(name)
+        if p and os.path.isfile(p):
+            return p
+            
+    return None
+
+def _format_html_inlines(text):
+    """Formats markdown inlines into rich HTML with strict bi-directional isolation and badge support."""
+    if not text:
+        return ""
+        
+    # 1. Protect existing HTML tags (e.g. <span class="badge..."> or <br>)
+    protected_tags = []
+    def _save_tag(m):
+        idx = len(protected_tags)
+        protected_tags.append(m.group(0))
+        return f"___HTML_TAG_{idx}___"
+        
+    text = re.sub(r'</?[a-zA-Z][^>]*>', _save_tag, text)
+    
+    # 2. Escape standard HTML entities
+    text = text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    
+    # 3. Inline code: `code` with strict isolation
+    def _code_repl(m):
+        code_body = m.group(1)
+        return f'<code dir="ltr" class="ltr-isolate">{code_body}</code>'
+    text = re.sub(r'`(.*?)`', _code_repl, text)
+    
+    # 4. Inline math: $x$
+    text = re.sub(r'\$([^$]+)\$', r'<span class="math ltr-isolate" dir="ltr">\1</span>', text)
+    
+    # 5. Links: [text](url)
+    text = re.sub(r'\[(.*?)\]\((.*?)\)', r'<a href="\2">\1</a>', text)
+    
+    # 6. Automatic Pill Badges: [Keyword] (not followed by '(')
+    def _badge_repl(m):
+        tag_text = m.group(1).strip()
+        lower = tag_text.lower()
+        if any(k in tag_text for k in ('اولویت اول', 'فوری', 'ضروری', 'بحرانی', 'خطر')) or any(k in lower for k in ('high', 'urgent', 'danger', 'critical', 'p0', 'p1')):
+            bcls = "badge badge-danger"
+        elif any(k in tag_text for k in ('تکمیل', 'انجام شده', 'پیشنهادی', 'موفق', 'تایید')) or any(k in lower for k in ('done', 'success', 'recommended', 'ok', 'resolved')):
+            bcls = "badge badge-success"
+        elif any(k in tag_text for k in ('مهم', 'هشدار', 'اولویت دوم', 'متوسط')) or any(k in lower for k in ('warning', 'medium', 'caution', 'p2')):
+            bcls = "badge badge-warning"
+        elif any(k in tag_text for k in ('اطلاعیه', 'جدید', 'در حال انجام', 'بررسی')) or any(k in lower for k in ('info', 'new', 'in progress', 'active', 'note', 'primary')):
+            bcls = "badge badge-blue"
+        else:
+            bcls = "badge badge-neutral"
+        tdir = 'dir="rtl"' if is_rtl_text(tag_text) else 'dir="ltr"'
+        return f'<span class="{bcls}" {tdir}>{tag_text}</span>'
+        
+    text = re.sub(r'\[([^\]\(\)\n]{2,30})\](?!\()', _badge_repl, text)
+    
+    # 7. Text formatting: bold, italic, strikethrough
+    text = re.sub(r'\*\*\*(.*?)\*\*\*', r'<strong><em>\1</em></strong>', text)
+    text = re.sub(r'___(.*?)___', r'<strong><em>\1</em></strong>', text)
+    text = re.sub(r'\*\*(.*?)\*\*', r'<strong>\1</strong>', text)
+    text = re.sub(r'__(.*?)__', r'<strong>\1</strong>', text)
+    text = re.sub(r'\*(.*?)\*', r'<em>\1</em>', text)
+    text = re.sub(r'_(.*?)_', r'<em>\1</em>', text)
+    text = re.sub(r'~~(.*?)~~', r'<del>\1</del>', text)
+    
+    # 8. Isolated Latin terms inside parentheses in Persian text (prevents parentheses flipping)
+    text = re.sub(r'\(([A-Za-z0-9_\-\.]{2,30})\)', r'(<span class="ltr-isolate" dir="ltr">\1</span>)', text)
+    
+    # 9. Restore protected HTML tags
+    for idx, orig_tag in enumerate(protected_tags):
+        text = text.replace(f"___HTML_TAG_{idx}___", orig_tag)
+        
+    return text
+
+def _render_html_table(table_lines):
+    """Parses markdown table into an executive HTML table with alignment, zebra striping and dark navy header."""
+    rows = []
+    alignments = []
+    for l in table_lines:
+        if re.match(r'^\|(?:\s*:?-+:?\s*\|)+$', l):
+            parts = [c.strip() for c in l.strip('|').split('|')]
+            alignments = []
+            for p in parts:
+                has_l = p.startswith(':')
+                has_r = p.endswith(':')
+                if has_l and has_r:
+                    alignments.append('center')
+                elif has_r:
+                    alignments.append('right')
+                elif has_l:
+                    alignments.append('left')
+                else:
+                    alignments.append(None)
+            continue
+            
+        cols = [c.strip() for c in l.strip('|').split('|')]
+        rows.append(cols)
+        
+    if not rows:
+        return ""
+        
+    has_rtl = any(is_rtl_text(c) for r in rows for c in r)
+    dir_attr = 'dir="rtl"' if has_rtl else 'dir="ltr"'
+    
+    html = [f'<div class="table-wrap" {dir_attr}><table {dir_attr}>']
+    for idx, r in enumerate(rows):
+        tag = "th" if idx == 0 else "td"
+        if idx == 0:
+            html.append("<thead><tr>")
+        elif idx == 1:
+            html.append("<tbody><tr>")
+        else:
+            html.append("<tr>")
+            
+        for c_idx, cell in enumerate(r):
+            align = None
+            if c_idx < len(alignments) and alignments[c_idx]:
+                align = alignments[c_idx]
+            
+            style_parts = []
+            if align:
+                style_parts.append(f"text-align: {align};")
+                
+            style_attr = f' style="{" ".join(style_parts)}"' if style_parts else ""
+            cell_dir = ' dir="rtl"' if is_rtl_text(cell) else ' dir="ltr"'
+            html.append(f'<{tag}{style_attr}{cell_dir}>{_format_html_inlines(cell)}</{tag}>')
+            
+        html.append("</tr>")
+        if idx == 0:
+            html.append("</thead>")
+            
+    if len(rows) > 1:
+        html.append("</tbody>")
+    html.append("</table></div>")
+    return "".join(html)
+
+def _render_callout_or_blockquote(bq_lines):
+    """Renders GitHub-style callout boxes or formal styled blockquotes."""
+    if not bq_lines:
+        return ""
+    
+    first_line = bq_lines[0].strip()
+    callout_match = re.match(r'^\[!(NOTE|INFO|WARNING|CAUTION|DANGER|TIP)\]\s*(.*)$', first_line, re.IGNORECASE)
+    
+    if callout_match:
+        ctype = callout_match.group(1).upper()
+        rest = callout_match.group(2).strip()
+        body_lines = ([rest] if rest else []) + bq_lines[1:]
+        
+        type_map = {
+            'NOTE': ('note', 'ℹ️', 'یادداشت', 'Note'),
+            'INFO': ('note', 'ℹ️', 'اطلاعیه', 'Information'),
+            'WARNING': ('warning', '⚠️', 'هشدار', 'Warning'),
+            'CAUTION': ('danger', '🛑', 'احتیاط', 'Caution'),
+            'DANGER': ('danger', '🛑', 'خطر', 'Danger'),
+            'TIP': ('tip', '💡', 'نکته کاربردی', 'Tip'),
+        }
+        type_class, icon, title_fa, title_en = type_map.get(ctype, ('note', 'ℹ️', 'یادداشت', 'Note'))
+        
+        full_body_text = " ".join(body_lines)
+        is_rtl = is_rtl_text(full_body_text) if full_body_text else True
+        title = title_fa if is_rtl else title_en
+        dir_attr = 'dir="rtl"' if is_rtl else 'dir="ltr"'
+        
+        content_html = "".join(f"<p>{_format_html_inlines(l)}</p>" for l in body_lines if l.strip())
+        
+        return f"""<div class="callout callout-{type_class}" {dir_attr}>
+  <div class="callout-header">
+    <span class="callout-icon">{icon}</span>
+    <strong class="callout-title">{title}</strong>
+  </div>
+  <div class="callout-body">
+    {content_html}
+  </div>
+</div>"""
+    else:
+        full_body_text = " ".join(bq_lines)
+        is_rtl = is_rtl_text(full_body_text)
+        dir_attr = 'dir="rtl"' if is_rtl else 'dir="ltr"'
+        content_html = "".join(f"<p>{_format_html_inlines(l)}</p>" for l in bq_lines if l.strip())
+        return f'<blockquote class="formal-quote" {dir_attr}>{content_html}</blockquote>'
+
+def _render_executive_card(h1_text):
+    """Renders the primary document H1 heading as an executive card with gradient and metadata."""
+    clean_h1 = re.sub(r'^[:\s\-]+', '', h1_text).strip()
+    is_rtl = is_rtl_text(clean_h1)
+    dir_attr = 'dir="rtl"' if is_rtl else 'dir="ltr"'
+    badge_text = "گزارش و مستندات رسمی" if is_rtl else "Executive Documentation"
+    engine_text = "سامانه تبدیل هوشمند اسناد" if is_rtl else "md_Converter Engine"
+    sub_text = "نسخه بهینه‌شده وکتور PDF" if is_rtl else "Modern Graphic Edition"
+    
+    return f"""<header class="executive-card" {dir_attr}>
+  <div class="executive-badge">{badge_text}</div>
+  <h1 class="executive-title">{_format_html_inlines(clean_h1)}</h1>
+  <div class="executive-footer">
+    <span class="executive-meta">{engine_text}</span>
+    <span class="executive-meta">{sub_text}</span>
+  </div>
+</header>"""
+
+def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mobile"):
+    """
+    Renders high-fidelity vector PDF from Markdown using Edge/Chrome headless.
+    Includes Vazirmatn Persian typography, executive card, GitHub callouts, and device presets.
+    """
+    browser_exe = find_headless_browser()
+    if not browser_exe:
+        print("    [!] No supported Chromium browser (Edge/Chrome/Brave) found for graphic PDF rendering.")
         return False
 
-def convert_md_to_pdf_edge(md_content, pdf_path):
-    """Fallback: Convert markdown to styled HTML and render PDF via Edge headless"""
-    try:
-        edge_exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-        if not os.path.exists(edge_exe):
+    abs_pdf = os.path.abspath(pdf_path)
+    if os.path.exists(abs_pdf):
+        try:
+            with open(abs_pdf, "a"):
+                pass
+        except IOError:
+            print(f"    [!] Destination PDF is locked by another program: {os.path.basename(abs_pdf)}")
+            print("        Please close the open PDF file in your viewer and retry.")
             return False
+
+    # Configure device preset (@page and font size)
+    if target_preset == "a4":
+        page_css = "@page { size: A4 portrait; margin: 18mm 20mm; }"
+        base_font_size = "10.5pt"
+    else:  # mobile/tablet friendly (default)
+        page_css = "@page { size: 155mm 235mm; margin: 10mm 11mm 11mm 11mm; }"
+        base_font_size = "11pt"
+
+    lines = md_content.splitlines()
+    i = 0
+    n = len(lines)
+    html_body = []
+    h1_encountered = False
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        
+        # Skip empty lines
+        if not stripped:
+            i += 1
+            continue
             
-        # Basic markdown to HTML conversion
-        html_body = []
-        in_code = False
-        for line in md_content.splitlines():
-            s = line.strip()
-            if s.startswith('```'):
-                in_code = not in_code
-                html_body.append("<pre><code>" if in_code else "</code></pre>")
-                continue
-            if in_code:
-                html_body.append(line.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;'))
-                continue
-            if not s:
-                continue
-            if s.startswith('# '):
-                html_body.append(f"<h1>{s[2:]}</h1>")
-            elif s.startswith('## '):
-                html_body.append(f"<h2>{s[3:]}</h2>")
-            elif s.startswith('### '):
-                html_body.append(f"<h3>{s[4:]}</h3>")
-            elif s.startswith('- ') or s.startswith('* '):
-                html_body.append(f"<li>{s[2:]}</li>")
-            elif re.match(r'^\d+\.\s+', s):
-                m = re.match(r'^\d+\.\s+(.*)$', s)
-                html_body.append(f"<li>{m.group(1)}</li>")
+        # Skip YAML frontmatter if at start
+        if i == 0 and stripped == '---':
+            i += 1
+            while i < n and lines[i].strip() != '---':
+                i += 1
+            if i < n:
+                i += 1
+            continue
+            
+        # 1. Code block fence
+        if stripped.startswith('```'):
+            code_lines = []
+            i += 1
+            while i < n and not lines[i].strip().startswith('```'):
+                code_lines.append(lines[i])
+                i += 1
+            if i < n:
+                i += 1
+            code_text = "\n".join(code_lines).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+            html_body.append(f"<pre><code>{code_text}</code></pre>")
+            continue
+            
+        # 2. Horizontal rule
+        if re.match(r'^(?:---|\*\*\*|___)\s*$', stripped):
+            html_body.append("<hr />")
+            i += 1
+            continue
+            
+        # 3. Images (![alt](path))
+        img_match = re.match(r'^\s*!\[(.*?)\]\((.*?)\)\s*$', stripped)
+        if img_match:
+            alt_text = img_match.group(1).strip()
+            img_path = img_match.group(2).strip()
+            if not os.path.isabs(img_path):
+                full_img_path = os.path.normpath(os.path.join(base_dir, img_path))
             else:
-                dir_attr = 'dir="rtl"' if is_rtl_text(s) else 'dir="ltr"'
-                html_body.append(f"<p {dir_attr}>{s}</p>")
+                full_img_path = img_path
                 
-        full_html = f"""<!DOCTYPE html>
-<html>
+            file_url = "file:///" + full_img_path.replace("\\", "/")
+            caption_html = f'<figcaption class="img-caption">{_format_html_inlines(alt_text)}</figcaption>' if alt_text else ''
+            html_body.append(f'<figure class="img-container"><img src="{file_url}" alt="{alt_text}" />{caption_html}</figure>')
+            i += 1
+            continue
+            
+        # 4. Tables (| ... |)
+        if stripped.startswith('|') and stripped.endswith('|'):
+            table_lines = []
+            while i < n and lines[i].strip().startswith('|') and lines[i].strip().endswith('|'):
+                table_lines.append(lines[i].strip())
+                i += 1
+            html_body.append(_render_html_table(table_lines))
+            continue
+            
+        # 5. Blockquotes and GitHub Callouts (> ...)
+        if stripped.startswith('>'):
+            bq_lines = []
+            while i < n and lines[i].strip().startswith('>'):
+                bq_lines.append(re.sub(r'^>\s?', '', lines[i].strip()))
+                i += 1
+            html_body.append(_render_callout_or_blockquote(bq_lines))
+            continue
+            
+        # 6. Headings (# H1 to ###### H6)
+        heading_match = re.match(r'^(#{1,6})\s+(.*)$', stripped)
+        if heading_match:
+            level = len(heading_match.group(1))
+            heading_text = heading_match.group(2).strip()
+            dir_attr = 'dir="rtl"' if is_rtl_text(heading_text) else 'dir="ltr"'
+            
+            if level == 1:
+                if not h1_encountered:
+                    html_body.append(_render_executive_card(heading_text))
+                    h1_encountered = True
+                else:
+                    html_body.append(f'<div class="section-h1-container" {dir_attr}><h1 class="section-h1">{_format_html_inlines(heading_text)}</h1></div>')
+            else:
+                html_body.append(f'<h{level} {dir_attr}>{_format_html_inlines(heading_text)}</h{level}>')
+            i += 1
+            continue
+            
+        # 7. Task Lists
+        task_match = re.match(r'^[*\-–]\s+\[([ xX])\]\s+(.*)$', stripped)
+        if task_match:
+            task_items = []
+            while i < n:
+                s = lines[i].strip()
+                tm = re.match(r'^[*\-–]\s+\[([ xX])\]\s+(.*)$', s)
+                if not tm:
+                    break
+                is_checked = tm.group(1).lower() == 'x'
+                ttext = tm.group(2).strip()
+                tdir = 'dir="rtl"' if is_rtl_text(ttext) else 'dir="ltr"'
+                chk_cls = "task-checkbox checked" if is_checked else "task-checkbox"
+                chk_mark = "✓" if is_checked else ""
+                task_items.append(f'<div class="task-item" {tdir}><span class="{chk_cls}">{chk_mark}</span><span>{_format_html_inlines(ttext)}</span></div>')
+                i += 1
+            html_body.append(f'<div class="task-list">{"".join(task_items)}</div>')
+            continue
+            
+        # 8. Lists (Unordered & Ordered)
+        if stripped.startswith('- ') or stripped.startswith('* '):
+            ul_items = []
+            while i < n:
+                s = lines[i].strip()
+                if not (s.startswith('- ') or s.startswith('* ')) or re.match(r'^[*\-–]\s+\[[ xX]\]', s):
+                    break
+                item_text = s[2:].strip()
+                ldir = 'dir="rtl"' if is_rtl_text(item_text) else 'dir="ltr"'
+                ul_items.append(f'<li {ldir}>{_format_html_inlines(item_text)}</li>')
+                i += 1
+            html_body.append(f'<ul>{"".join(ul_items)}</ul>')
+            continue
+            
+        if re.match(r'^\d+\.\s+', stripped):
+            ol_items = []
+            while i < n:
+                s = lines[i].strip()
+                m = re.match(r'^\d+\.\s+(.*)$', s)
+                if not m:
+                    break
+                item_text = m.group(1).strip()
+                ldir = 'dir="rtl"' if is_rtl_text(item_text) else 'dir="ltr"'
+                ol_items.append(f'<li {ldir}>{_format_html_inlines(item_text)}</li>')
+                i += 1
+            html_body.append(f'<ol>{"".join(ol_items)}</ol>')
+            continue
+            
+        # 9. Standard Paragraph
+        dir_attr = 'dir="rtl"' if is_rtl_text(stripped) else 'dir="ltr"'
+        html_body.append(f'<p {dir_attr}>{_format_html_inlines(stripped)}</p>')
+        i += 1
+
+    doc_is_rtl = is_rtl_text(md_content)
+    doc_dir = "rtl" if doc_is_rtl else "ltr"
+    doc_lang = "fa" if doc_is_rtl else "en"
+
+    full_html = f"""<!DOCTYPE html>
+<html dir="{doc_dir}" lang="{doc_lang}">
 <head>
 <meta charset="UTF-8">
+<title>md_Converter Document</title>
 <style>
-  @page {{ size: A4 portrait; margin: 20mm; }}
-  body {{ font-family: 'Times New Roman', serif; font-size: 11pt; line-height: 1.35; color: #111; }}
-  h1 {{ font-size: 16pt; border-bottom: 1px solid #ccc; padding-bottom: 4px; }}
-  h2 {{ font-size: 13pt; border-bottom: 1px solid #ddd; padding-bottom: 3px; margin-top: 14px; }}
-  h3 {{ font-size: 11.5pt; margin-top: 10px; }}
-  p {{ text-align: justify; margin: 0 0 6px 0; }}
-  li {{ margin-bottom: 3px; }}
-  pre {{ background: #f6f8fa; padding: 8px; border: 1px solid #d0d7de; font-family: Consolas; font-size: 9.5pt; }}
+  @import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;600;700;800&display=swap');
+  
+  {page_css}
+  
+  :root {{
+    --base-font-size: {base_font_size};
+    --line-height: 1.8;
+  }}
+  
+  * {{
+    box-sizing: border-box;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }}
+  
+  body {{
+    font-family: 'Vazirmatn', 'Segoe UI', Tahoma, Arial, sans-serif;
+    font-size: var(--base-font-size);
+    line-height: var(--line-height);
+    color: #1e293b;
+    background-color: #ffffff;
+    margin: 0;
+    padding: 0;
+    text-rendering: optimizeLegibility;
+  }}
+  
+  /* Executive Card */
+  .executive-card {{
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+    color: #ffffff;
+    border-radius: 12px;
+    padding: 22px 24px;
+    margin: 0 0 22px 0;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.15);
+    page-break-inside: avoid;
+  }}
+  [dir="rtl"] .executive-card {{ text-align: right; }}
+  [dir="ltr"] .executive-card {{ text-align: left; }}
+  .executive-badge {{
+    display: inline-block;
+    background: rgba(255, 255, 255, 0.16);
+    color: #93c5fd;
+    border: 1px solid rgba(147, 197, 253, 0.35);
+    padding: 3px 12px;
+    border-radius: 9999px;
+    font-size: 8.5pt;
+    font-weight: 600;
+    margin-bottom: 12px;
+    letter-spacing: 0.3px;
+  }}
+  .executive-title {{
+    color: #ffffff !important;
+    font-size: 16.5pt !important;
+    font-weight: 800 !important;
+    margin: 0 0 14px 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    line-height: 1.45 !important;
+  }}
+  .executive-footer {{
+    border-top: 1px solid rgba(255, 255, 255, 0.18);
+    padding-top: 10px;
+    margin-top: 6px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 8.5pt;
+    color: #cbd5e1;
+  }}
+  .executive-meta {{ opacity: 0.9; }}
+  
+  /* Headings */
+  .section-h1 {{
+    font-size: 15pt;
+    color: #0f172a;
+    font-weight: 800;
+    border-bottom: 2.5px solid #2563eb;
+    padding-bottom: 6px;
+    margin-top: 24px;
+    margin-bottom: 12px;
+    page-break-after: avoid;
+  }}
+  h2 {{
+    background-color: #f8fafc;
+    color: #0f172a;
+    font-size: 12.5pt;
+    font-weight: 700;
+    padding: 8px 12px;
+    margin-top: 20px;
+    margin-bottom: 10px;
+    border-radius: 4px;
+    page-break-after: avoid;
+    line-height: 1.5;
+  }}
+  [dir="rtl"] h2, h2[dir="rtl"] {{
+    border-right: 4.5px solid #2563eb;
+    text-align: right;
+  }}
+  [dir="ltr"] h2, h2[dir="ltr"] {{
+    border-left: 4.5px solid #2563eb;
+    text-align: left;
+  }}
+  h3 {{
+    color: #1e3a8a;
+    font-size: 11.5pt;
+    font-weight: 700;
+    margin-top: 16px;
+    margin-bottom: 6px;
+    page-break-after: avoid;
+    line-height: 1.5;
+  }}
+  [dir="rtl"] h3, h3[dir="rtl"] {{ text-align: right; }}
+  [dir="ltr"] h3, h3[dir="ltr"] {{ text-align: left; }}
+  h4, h5, h6 {{
+    color: #334155;
+    font-size: 10.5pt;
+    font-weight: 600;
+    margin-top: 12px;
+    margin-bottom: 4px;
+    page-break-after: avoid;
+  }}
+  
+  /* Paragraphs & Typography */
+  p {{
+    margin: 0 0 8px 0;
+    text-align: justify;
+  }}
+  [dir="rtl"] p {{ text-align: justify; direction: rtl; }}
+  [dir="ltr"] p {{ text-align: left; direction: ltr; }}
+  
+  /* Callouts & Blockquotes */
+  .callout {{
+    border-radius: 8px;
+    margin: 16px 0;
+    padding: 12px 16px;
+    page-break-inside: avoid;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+  }}
+  [dir="rtl"] .callout, .callout[dir="rtl"] {{
+    border-right: 4.5px solid;
+    text-align: right;
+  }}
+  [dir="ltr"] .callout, .callout[dir="ltr"] {{
+    border-left: 4.5px solid;
+    text-align: left;
+  }}
+  .callout-note {{
+    background-color: #eff6ff;
+    border-color: #2563eb;
+    color: #1e3a8a;
+  }}
+  .callout-warning {{
+    background-color: #fffbeb;
+    border-color: #d97706;
+    color: #78350f;
+  }}
+  .callout-danger {{
+    background-color: #fef2f2;
+    border-color: #dc2626;
+    color: #7f1d1d;
+  }}
+  .callout-tip {{
+    background-color: #f0fdf4;
+    border-color: #16a34a;
+    color: #14532d;
+  }}
+  .callout-header {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    margin-bottom: 6px;
+    font-size: 10pt;
+  }}
+  .callout-title {{
+    font-size: 10pt;
+    font-weight: 700;
+  }}
+  .callout-body {{
+    font-size: 9.5pt;
+    line-height: 1.7;
+  }}
+  .callout-body p {{
+    margin: 4px 0;
+  }}
+  blockquote.formal-quote {{
+    background-color: #f8fafc;
+    border-radius: 6px;
+    margin: 14px 0;
+    padding: 10px 16px;
+    color: #334155;
+    page-break-inside: avoid;
+  }}
+  [dir="rtl"] blockquote.formal-quote {{
+    border-right: 4px solid #64748b;
+    text-align: right;
+  }}
+  [dir="ltr"] blockquote.formal-quote {{
+    border-left: 4px solid #64748b;
+    text-align: left;
+  }}
+  blockquote.formal-quote p {{
+    margin: 4px 0;
+    font-style: italic;
+  }}
+  
+  /* Tables */
+  .table-wrap {{
+    width: 100%;
+    margin: 16px 0;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid #cbd5e1;
+    page-break-inside: avoid;
+  }}
+  table {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 9pt;
+    background-color: #ffffff;
+  }}
+  th, td {{
+    padding: 7px 10px;
+    border-bottom: 1px solid #e2e8f0;
+    border-left: 1px solid #f1f5f9;
+    border-right: 1px solid #f1f5f9;
+    vertical-align: middle;
+    line-height: 1.5;
+  }}
+  th {{
+    background-color: #1e293b;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 9pt;
+    border: none;
+    letter-spacing: 0.2px;
+  }}
+  tbody tr:nth-child(even) {{
+    background-color: #f8fafc;
+  }}
+  tbody tr:hover {{
+    background-color: #f1f5f9;
+  }}
+  
+  /* Badges & Tags */
+  .badge {{
+    display: inline-block;
+    font-size: 8pt;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    margin: 0 2px;
+    vertical-align: middle;
+    white-space: nowrap;
+    line-height: 1.4;
+  }}
+  .badge-blue, .badge-info {{ background-color: #dbeafe; color: #1e40af; border: 1px solid #bfdbfe; }}
+  .badge-green, .badge-success {{ background-color: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }}
+  .badge-amber, .badge-warning {{ background-color: #fef3c7; color: #92400e; border: 1px solid #fde68a; }}
+  .badge-red, .badge-danger {{ background-color: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }}
+  .badge-neutral {{ background-color: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }}
+  
+  /* Lists & Task Lists */
+  ul, ol {{
+    margin: 6px 0 10px 0;
+    padding-right: 22px;
+    padding-left: 22px;
+    line-height: 1.7;
+  }}
+  li {{
+    margin-bottom: 4px;
+  }}
+  .task-list {{
+    margin: 10px 0;
+  }}
+  .task-item {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 5px 0;
+    font-size: 10pt;
+  }}
+  .task-checkbox {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    border: 1.5px solid #64748b;
+    border-radius: 3.5px;
+    font-size: 10px;
+    line-height: 1;
+    flex-shrink: 0;
+  }}
+  .task-checkbox.checked {{
+    background-color: #2563eb;
+    border-color: #2563eb;
+    color: #ffffff;
+    font-weight: bold;
+  }}
+  
+  /* Code Blocks & Inline Code */
+  pre {{
+    background: #0f172a;
+    color: #f8fafc;
+    padding: 12px 14px;
+    border-radius: 8px;
+    font-family: 'Consolas', 'Cascadia Code', monospace;
+    font-size: 8.8pt;
+    line-height: 1.5;
+    overflow-x: auto;
+    direction: ltr !important;
+    text-align: left !important;
+    unicode-bidi: isolate !important;
+    margin: 12px 0;
+    border: 1px solid #334155;
+    page-break-inside: avoid;
+  }}
+  pre code {{
+    background: transparent !important;
+    color: inherit !important;
+    padding: 0 !important;
+    border: none !important;
+    font-size: inherit !important;
+    display: block;
+  }}
+  code {{
+    font-family: 'Consolas', 'Cascadia Code', monospace;
+    background-color: #f1f5f9;
+    color: #b91c1c;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid #e2e8f0;
+    font-size: 0.88em;
+    direction: ltr !important;
+    unicode-bidi: isolate !important;
+    display: inline-block;
+  }}
+  .ltr-isolate {{
+    direction: ltr !important;
+    unicode-bidi: isolate !important;
+    display: inline-block;
+  }}
+  .math {{
+    font-family: 'Cambria Math', serif;
+    font-style: italic;
+    direction: ltr !important;
+    unicode-bidi: isolate !important;
+  }}
+  
+  /* Images & Rules */
+  hr {{
+    border: none;
+    border-top: 1px solid #e2e8f0;
+    margin: 18px 0;
+  }}
+  img {{
+    max-width: 100%;
+    height: auto;
+    border-radius: 6px;
+    display: block;
+    margin: 10px auto;
+  }}
+  .img-container {{
+    margin: 12px 0;
+    text-align: center;
+    page-break-inside: avoid;
+  }}
+  .img-caption {{
+    text-align: center;
+    font-size: 8.5pt;
+    color: #64748b;
+    font-style: italic;
+    margin-top: 4px;
+  }}
+  a {{
+    color: #2563eb;
+    text-decoration: underline;
+  }}
 </style>
 </head>
 <body>
 {''.join(html_body)}
 </body>
 </html>"""
-        temp_html = pdf_path + ".temp.html"
+
+    temp_html = abs_pdf + ".temp.html"
+    try:
         with open(temp_html, "w", encoding="utf-8") as f:
             f.write(full_html)
             
         cmd = [
-            edge_exe,
+            browser_exe,
             "--headless",
             "--disable-gpu",
+            "--allow-file-access-from-files",
+            "--no-pdf-header-footer",
             "--run-all-compositor-stages-before-draw",
-            f"--print-to-pdf={pdf_path}",
+            "--virtual-time-budget=2000",
+            f"--print-to-pdf={abs_pdf}",
             temp_html
         ]
-        res = subprocess.run(cmd, capture_output=True)
-        if os.path.exists(temp_html):
-            os.remove(temp_html)
-        return res.returncode == 0
+        res = subprocess.run(cmd, capture_output=True, timeout=30)
+        return res.returncode == 0 and os.path.exists(abs_pdf)
     except Exception as e:
-        print(f"Edge PDF fallback error: {e}")
+        print(f"    [!] Headless browser PDF rendering error: {e}")
         return False
+    finally:
+        if os.path.exists(temp_html):
+            try:
+                os.remove(temp_html)
+            except Exception:
+                pass
 
-def convert_markdown_file(input_file):
+def convert_markdown_file(input_file, engine="graphic", target="mobile"):
+    """
+    Converts a single markdown file to DOCX and vector PDF.
+    Keeps DOCX intact and uses the specified PDF engine ('graphic' or 'word') with graceful fallback.
+    """
     input_file = os.path.abspath(input_file)
     if not os.path.exists(input_file):
-        print(f"Error: File not found: {input_file}")
-        return False
+        print(f"[ERROR] File not found: {input_file}")
+        return None, None
         
     base_name = os.path.splitext(input_file)[0]
     out_docx = base_name + ".docx"
     out_pdf = base_name + ".pdf"
     
-    print(f"\n[md2doc] Processing: {os.path.basename(input_file)}")
+    print(f"\n[md_Converter] Processing: {os.path.basename(input_file)}")
+    print(f"               Engine: {engine.upper()} | Preset: {target.upper()}")
+    
     with open(input_file, "r", encoding="utf-8", errors="ignore") as f:
         md_text = f.read()
         
-    # 1. Generate DOCX
+    # 1. Generate DOCX (Kept intact for users requiring editable Word output)
     print(f" -> Generating DOCX: {os.path.basename(out_docx)}...")
     parse_markdown_to_docx(md_text, out_docx)
     print("    [OK] DOCX generated successfully.")
     
-    # 2. Generate PDF
+    # 2. Generate PDF using decoupled pipeline
     print(f" -> Generating PDF: {os.path.basename(out_pdf)}...")
-    pdf_ok = convert_docx_to_pdf_word(out_docx, out_pdf)
-    if not pdf_ok:
-        pdf_ok = convert_md_to_pdf_edge(md_text, out_pdf)
-        
+    pdf_ok = False
+    
+    if engine == "graphic":
+        pdf_ok = convert_md_to_pdf_edge(md_text, out_pdf, base_dir=os.path.dirname(input_file), target_preset=target)
+        if not pdf_ok:
+            print("    [Notice] Graphic engine unavailable or failed. Attempting Word COM fallback...")
+            pdf_ok = convert_docx_to_pdf_word(out_docx, out_pdf)
+    else:
+        pdf_ok = convert_docx_to_pdf_word(out_docx, out_pdf)
+        if not pdf_ok:
+            print("    [Notice] Word COM unavailable or failed. Attempting Graphic engine fallback...")
+            pdf_ok = convert_md_to_pdf_edge(md_text, out_pdf, base_dir=os.path.dirname(input_file), target_preset=target)
+            
     if pdf_ok:
         print("    [OK] PDF generated successfully.")
     else:
         print("    [!] Could not generate PDF automatically. You can export PDF directly from Word.")
         
-    return out_docx, out_pdf
+    return out_docx, (out_pdf if pdf_ok else None)
 
-def main():
-    target_file = None
-    is_gui = False
+def parse_cli_args(argv):
+    """
+    Parses CLI flags (--engine, --target) and collects file paths.
+    Returns: (engine, target, files) or (None, None, None) on help.
+    """
+    engine = "graphic"
+    target = "mobile"
+    files = []
     
-    # If file passed as CLI argument (e.g. from drag & drop or terminal)
-    if len(sys.argv) > 1 and sys.argv[1].strip():
-        arg_file = sys.argv[1].strip().strip('"').strip("'")
-        if os.path.exists(arg_file):
-            target_file = arg_file
+    i = 1
+    while i < len(argv):
+        arg = argv[i].strip().strip('"').strip("'")
+        if not arg:
+            i += 1
+            continue
             
-    # If no argument, open file picker GUI
-    if not target_file:
-        is_gui = True
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes('-topmost', True)
+        if arg in ('-h', '--help', '/?'):
+            return None, None, None
+            
+        if arg.startswith('--target='):
+            val = arg.split('=', 1)[1].strip().lower()
+            if val in ('mobile', 'a4'):
+                target = val
+        elif arg == '--target' and i + 1 < len(argv):
+            val = argv[i + 1].strip().lower()
+            if val in ('mobile', 'a4'):
+                target = val
+                i += 1
+        elif arg.startswith('--engine='):
+            val = arg.split('=', 1)[1].strip().lower()
+            if val in ('graphic', 'word'):
+                engine = val
+        elif arg == '--engine' and i + 1 < len(argv):
+            val = argv[i + 1].strip().lower()
+            if val in ('graphic', 'word'):
+                engine = val
+                i += 1
+        elif os.path.isfile(arg):
+            files.append(os.path.abspath(arg))
+        else:
+            if not arg.startswith('--'):
+                print(f"[Warning] File not found or ignored: {arg}")
+        i += 1
         
-        target_file = filedialog.askopenfilename(
-            title="انتخاب فایل مارک‌دان / Select Markdown File",
+    return engine, target, files
+
+def show_conversion_dialog():
+    """
+    Interactive modal dialog when launched without arguments.
+    Allows user to select PDF Theme and Page Format, then pick file(s).
+    """
+    selected_options = {'engine': 'graphic', 'target': 'mobile', 'files': []}
+    
+    root = tk.Tk()
+    root.title("md_Converter — تنظیمات تبدیل مارک‌دان")
+    root.resizable(False, False)
+    root.attributes('-topmost', True)
+    
+    bg_color = "#f8fafc"
+    text_color = "#0f172a"
+    accent_blue = "#2563eb"
+    
+    root.configure(bg=bg_color)
+    
+    w, h = 480, 420
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    x = (sw - w) // 2
+    y = (sh - h) // 2
+    root.geometry(f"{w}x{h}+{x}+{y}")
+    
+    font_title = ("Segoe UI", 12, "bold")
+    font_bold = ("Segoe UI", 10, "bold")
+    font_normal = ("Segoe UI", 9)
+    font_desc = ("Segoe UI", 8)
+    
+    # Header Banner
+    header_frame = tk.Frame(root, bg="#0f172a", padx=16, pady=12)
+    header_frame.pack(fill="x")
+    
+    lbl_title = tk.Label(
+        header_frame,
+        text="md_Converter — تبدیل مارک‌دان به Word و PDF",
+        font=font_title,
+        fg="#ffffff",
+        bg="#0f172a"
+    )
+    lbl_title.pack(anchor="w")
+    
+    lbl_subtitle = tk.Label(
+        header_frame,
+        text="موتور گرافیکی مدرن، وب تایپوگرافی فارسی و بهینه‌سازی موبایل/تبلت",
+        font=font_desc,
+        fg="#94a3b8",
+        bg="#0f172a"
+    )
+    lbl_subtitle.pack(anchor="w", pady=(2, 0))
+    
+    # Content Frame
+    content_frame = tk.Frame(root, bg=bg_color, padx=16, pady=12)
+    content_frame.pack(fill="both", expand=True)
+    
+    # 1. Engine / Theme Selection
+    lbl_engine = tk.Label(
+        content_frame,
+        text="موتور و قالب PDF (PDF Theme / Engine):",
+        font=font_bold,
+        fg=text_color,
+        bg=bg_color
+    )
+    lbl_engine.pack(anchor="w", pady=(4, 2))
+    
+    engine_var = tk.StringVar(value="graphic")
+    rb_eng1 = tk.Radiobutton(
+        content_frame,
+        text="Modern Graphic (پیشنهادی - مدرن و گرافیکی)",
+        variable=engine_var,
+        value="graphic",
+        font=font_normal,
+        fg="#1e40af",
+        bg=bg_color,
+        activebackground=bg_color,
+        selectcolor=bg_color
+    )
+    rb_eng1.pack(anchor="w", padx=12)
+    
+    rb_eng2 = tk.Radiobutton(
+        content_frame,
+        text="Classic Office (اداری کلاسیک Word)",
+        variable=engine_var,
+        value="word",
+        font=font_normal,
+        fg="#475569",
+        bg=bg_color,
+        activebackground=bg_color,
+        selectcolor=bg_color
+    )
+    rb_eng2.pack(anchor="w", padx=12)
+    
+    # 2. Target Page Format Selection
+    lbl_target = tk.Label(
+        content_frame,
+        text="ابعاد و فرمت صفحه (Page Format):",
+        font=font_bold,
+        fg=text_color,
+        bg=bg_color
+    )
+    lbl_target.pack(anchor="w", pady=(12, 2))
+    
+    target_var = tk.StringVar(value="mobile")
+    rb_tar1 = tk.Radiobutton(
+        content_frame,
+        text="Mobile & Tablet (بهینه موبایل و تبلت - ۱۵۵×۲۳۵ میلی‌متر)",
+        variable=target_var,
+        value="mobile",
+        font=font_normal,
+        fg="#1e40af",
+        bg=bg_color,
+        activebackground=bg_color,
+        selectcolor=bg_color
+    )
+    rb_tar1.pack(anchor="w", padx=12)
+    
+    rb_tar2 = tk.Radiobutton(
+        content_frame,
+        text="A4 Print (استاندارد چاپی A4)",
+        variable=target_var,
+        value="a4",
+        font=font_normal,
+        fg="#475569",
+        bg=bg_color,
+        activebackground=bg_color,
+        selectcolor=bg_color
+    )
+    rb_tar2.pack(anchor="w", padx=12)
+    
+    # Action Buttons Frame
+    btn_frame = tk.Frame(root, bg=bg_color, padx=16, pady=12)
+    btn_frame.pack(fill="x", side="bottom")
+    
+    def on_convert():
+        root.withdraw()
+        files = filedialog.askopenfilenames(
+            title="انتخاب فایل‌های مارک‌دان جهت تبدیل",
             filetypes=[("Markdown Files", "*.md;*.markdown"), ("All Files", "*.*")]
         )
+        if files:
+            selected_options['engine'] = engine_var.get()
+            selected_options['target'] = target_var.get()
+            selected_options['files'] = list(files)
+            root.destroy()
+        else:
+            root.deiconify()
+            
+    def on_cancel():
         root.destroy()
         
-    if not target_file:
-        print("[md2doc] No file selected. Exiting.")
-        return
-        
-    out_docx, out_pdf = convert_markdown_file(target_file)
+    btn_convert = tk.Button(
+        btn_frame,
+        text="انتخاب فایل(ها) و شروع تبدیل...",
+        command=on_convert,
+        bg=accent_blue,
+        fg="#ffffff",
+        font=font_bold,
+        relief="flat",
+        padx=14,
+        pady=6,
+        cursor="hand2"
+    )
+    btn_convert.pack(side="right")
     
+    btn_cancel = tk.Button(
+        btn_frame,
+        text="انصراف",
+        command=on_cancel,
+        bg="#e2e8f0",
+        fg="#334155",
+        font=font_normal,
+        relief="flat",
+        padx=12,
+        pady=6,
+        cursor="hand2"
+    )
+    btn_cancel.pack(side="left")
+    
+    root.mainloop()
+    return selected_options['engine'], selected_options['target'], selected_options['files']
+
+def main():
+    engine, target, target_files = parse_cli_args(sys.argv)
+    
+    if engine is None:
+        print("\nmd_Converter — Markdown to Professional DOCX & Vector PDF Converter")
+        print("Usage:")
+        print("    python md_Converter.py [file1.md] [file2.md] [options]")
+        print("\nOptions:")
+        print("    --engine=graphic     Use Modern Graphic HTML/CSS Engine via Edge/Chrome (Default)")
+        print("    --engine=word        Use Classic Office Word COM Automation")
+        print("    --target=mobile      Mobile & Tablet viewport optimization (155x235mm, Default)")
+        print("    --target=a4          Standard Desktop A4 print format (210x297mm)")
+        print("    -h, --help           Show this help message\n")
+        return
+
+    is_gui = False
+    
+    # If no files passed as arguments, open interactive GUI settings dialog
+    if not target_files:
+        is_gui = True
+        gui_engine, gui_target, gui_files = show_conversion_dialog()
+        if not gui_files:
+            print("[md_Converter] No file selected. Exiting.")
+            return
+        engine = gui_engine
+        target = gui_target
+        target_files = gui_files
+
+    successful = []
+    for fpath in target_files:
+        out_docx, out_pdf = convert_markdown_file(fpath, engine=engine, target=target)
+        if out_docx:
+            successful.append((fpath, out_docx, out_pdf))
+            
     print("\n" + "="*50)
-    print("Conversion completed successfully!")
-    print(f"DOCX: {out_docx}")
-    print(f"PDF:  {out_pdf}")
+    print(f"Completed! {len(successful)} of {len(target_files)} file(s) converted successfully.")
+    for orig, docx_f, pdf_f in successful:
+        print(f" - {os.path.basename(orig)} -> {os.path.basename(docx_f)}" + (f", {os.path.basename(pdf_f)}" if pdf_f else ""))
     print("="*50 + "\n")
     
-    # Show GUI completion message only when launched via GUI picker
-    if is_gui:
+    if is_gui and successful:
         try:
             root = tk.Tk()
             root.withdraw()
             root.attributes('-topmost', True)
-            msg = f"عملیات تبدیل با موفقیت انجام شد:\n\nDOCX: {os.path.basename(out_docx)}\nPDF: {os.path.basename(out_pdf)}\n\nمحل ذخیره: در همان پوشه فایل اصلی"
-            messagebox.showinfo("md2doc — تبدیل موفق", msg)
+            if len(successful) == 1:
+                _, d, p = successful[0]
+                p_name = os.path.basename(p) if p else "N/A"
+                msg = f"Conversion completed successfully!\n\nDOCX: {os.path.basename(d)}\nPDF:  {p_name}\n\nSaved to the original file directory."
+            else:
+                msg = f"Conversion completed successfully for {len(successful)} file(s)!\n\nSaved to their original directories."
+            messagebox.showinfo("md_Converter — Success", msg)
             root.destroy()
         except Exception:
             pass
