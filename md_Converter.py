@@ -1994,11 +1994,15 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
             except Exception:
                 pass
 
-def convert_markdown_file(input_file, engine="graphic", target="mobile"):
+def convert_markdown_file(input_file, engine="graphic", target="mobile", export_docx=True, export_pdf=True):
     """
-    Converts a single markdown file to DOCX and vector PDF.
+    Converts a single markdown file to DOCX and/or vector PDF.
     Keeps DOCX intact and uses the specified PDF engine ('graphic' or 'word') with graceful fallback.
     """
+    if not export_docx and not export_pdf:
+        print(f"[md_Converter] No output formats selected for {os.path.basename(input_file)}.")
+        return None, None
+
     input_file = os.path.abspath(input_file)
     if not os.path.exists(input_file):
         print(f"[ERROR] File not found: {input_file}")
@@ -2009,45 +2013,73 @@ def convert_markdown_file(input_file, engine="graphic", target="mobile"):
     out_pdf = base_name + ".pdf"
     
     print(f"\n[md_Converter] Processing: {os.path.basename(input_file)}")
-    print(f"               Engine: {engine.upper()} | Preset: {target.upper()}")
+    formats_str = "+".join(filter(None, ["DOCX" if export_docx else None, "PDF" if export_pdf else None]))
+    print(f"               Engine: {engine.upper()} | Preset: {target.upper()} | Outputs: {formats_str}")
     
     with open(input_file, "r", encoding="utf-8", errors="ignore") as f:
         md_text = f.read()
         
-    # 1. Generate DOCX (Kept intact for users requiring editable Word output)
-    print(f" -> Generating DOCX: {os.path.basename(out_docx)}...")
-    parse_markdown_to_docx(md_text, out_docx, target=target)
-    print("    [OK] DOCX generated successfully.")
+    docx_generated = False
+    temp_docx_created = False
+
+    # 1. Generate DOCX if requested or if Word COM needs it
+    need_docx_for_conversion = export_docx or (export_pdf and engine == "word")
     
-    # 2. Generate PDF using decoupled pipeline
-    print(f" -> Generating PDF: {os.path.basename(out_pdf)}...")
-    pdf_ok = False
-    
-    if engine == "graphic":
-        pdf_ok = convert_md_to_pdf_edge(md_text, out_pdf, base_dir=os.path.dirname(input_file), target_preset=target)
-        if not pdf_ok:
-            print("    [Notice] Graphic engine unavailable or failed. Attempting Word COM fallback...")
-            pdf_ok = convert_docx_to_pdf_word(out_docx, out_pdf)
-    else:
-        pdf_ok = convert_docx_to_pdf_word(out_docx, out_pdf)
-        if not pdf_ok:
-            print("    [Notice] Word COM unavailable or failed. Attempting Graphic engine fallback...")
-            pdf_ok = convert_md_to_pdf_edge(md_text, out_pdf, base_dir=os.path.dirname(input_file), target_preset=target)
+    if need_docx_for_conversion:
+        print(f" -> Generating DOCX: {os.path.basename(out_docx)}...")
+        parse_markdown_to_docx(md_text, out_docx, target=target)
+        docx_generated = True
+        if not export_docx:
+            temp_docx_created = True
+        else:
+            print("    [OK] DOCX generated successfully.")
             
-    if pdf_ok:
-        print("    [OK] PDF generated successfully.")
-    else:
-        print("    [!] Could not generate PDF automatically. You can export PDF directly from Word.")
+    # 2. Generate PDF if requested
+    pdf_ok = False
+    if export_pdf:
+        print(f" -> Generating PDF: {os.path.basename(out_pdf)}...")
         
-    return out_docx, (out_pdf if pdf_ok else None)
+        if engine == "graphic":
+            pdf_ok = convert_md_to_pdf_edge(md_text, out_pdf, base_dir=os.path.dirname(input_file), target_preset=target)
+            if not pdf_ok:
+                print("    [Notice] Graphic engine unavailable or failed. Attempting Word COM fallback...")
+                if not docx_generated:
+                    parse_markdown_to_docx(md_text, out_docx, target=target)
+                    docx_generated = True
+                    if not export_docx:
+                        temp_docx_created = True
+                pdf_ok = convert_docx_to_pdf_word(out_docx, out_pdf)
+        else:
+            pdf_ok = convert_docx_to_pdf_word(out_docx, out_pdf)
+            if not pdf_ok:
+                print("    [Notice] Word COM unavailable or failed. Attempting Graphic engine fallback...")
+                pdf_ok = convert_md_to_pdf_edge(md_text, out_pdf, base_dir=os.path.dirname(input_file), target_preset=target)
+                
+        if pdf_ok:
+            print("    [OK] PDF generated successfully.")
+        else:
+            print("    [!] Could not generate PDF automatically. You can export PDF directly from Word.")
+
+    # Cleanup temporary DOCX if user did not request DOCX output
+    if temp_docx_created and os.path.exists(out_docx):
+        try:
+            os.remove(out_docx)
+        except Exception:
+            pass
+
+    final_docx = out_docx if (export_docx and docx_generated and os.path.exists(out_docx)) else None
+    final_pdf = out_pdf if (export_pdf and pdf_ok and os.path.exists(out_pdf)) else None
+    return final_docx, final_pdf
 
 def parse_cli_args(argv):
     """
-    Parses CLI flags (--engine, --target, --gui) and collects file paths.
-    Returns: (engine, target, files, is_gui) or (None, None, None, False) on help.
+    Parses CLI flags (--engine, --target, --gui, export options) and collects file paths.
+    Returns: (engine, target, files, is_gui, export_docx, export_pdf) or (None, None, None, False, False, False) on help.
     """
     engine = "graphic"
     target = "mobile"
+    export_docx = True
+    export_pdf = True
     files = []
     is_gui = False
     
@@ -2059,7 +2091,7 @@ def parse_cli_args(argv):
             continue
             
         if arg in ('-h', '--help', '/?'):
-            return None, None, None, False
+            return None, None, None, False, False, False
             
         if arg == '--gui':
             is_gui = True
@@ -2081,6 +2113,16 @@ def parse_cli_args(argv):
             if val in ('graphic', 'word'):
                 engine = val
                 i += 1
+        elif arg in ('--docx-only', '--only-docx'):
+            export_docx = True
+            export_pdf = False
+        elif arg in ('--pdf-only', '--only-pdf'):
+            export_pdf = True
+            export_docx = False
+        elif arg in ('--no-docx', '--without-docx'):
+            export_docx = False
+        elif arg in ('--no-pdf', '--without-pdf'):
+            export_pdf = False
         elif os.path.isfile(arg):
             files.append(os.path.abspath(arg))
         else:
@@ -2088,16 +2130,22 @@ def parse_cli_args(argv):
                 print(f"[Warning] File not found or ignored: {arg}")
         i += 1
         
-    return engine, target, files, is_gui
+    return engine, target, files, is_gui, export_docx, export_pdf
 
 def show_conversion_dialog(initial_files=None):
     """
     Interactive modal dialog.
-    Allows user to select PDF Theme and Page Format, then start conversion.
+    Allows user to select Output Formats, PDF Theme and Page Format, then start conversion.
     If initial_files is provided, displays the target file and button says 'شروع تبدیل'.
     """
     current_files = [os.path.abspath(f) for f in initial_files] if initial_files else []
-    selected_options = {'engine': 'graphic', 'target': 'mobile', 'files': []}
+    selected_options = {
+        'engine': 'graphic',
+        'target': 'mobile',
+        'export_docx': True,
+        'export_pdf': True,
+        'files': []
+    }
     
     root = tk.Tk()
     root.title("md_Converter — تنظیمات تبدیل مارک‌دان")
@@ -2109,7 +2157,6 @@ def show_conversion_dialog(initial_files=None):
     accent_blue = "#2563eb"
     
     root.configure(bg=bg_color)
-    
     
     font_title = ("Segoe UI", 12, "bold")
     font_bold = ("Segoe UI", 10, "bold")
@@ -2249,6 +2296,43 @@ def show_conversion_dialog(initial_files=None):
         selectcolor=bg_color
     )
     rb_tar2.pack(anchor="w", padx=12)
+
+    # 3. Output Formats Selection
+    lbl_outputs = tk.Label(
+        content_frame,
+        text="فرمت‌های خروجی مورد نظر (Outputs):",
+        font=font_bold,
+        fg=text_color,
+        bg=bg_color
+    )
+    lbl_outputs.pack(anchor="w", pady=(10, 2))
+
+    pdf_var = tk.BooleanVar(value=True)
+    docx_var = tk.BooleanVar(value=True)
+
+    cb_pdf = tk.Checkbutton(
+        content_frame,
+        text="خروجی PDF (.pdf)",
+        variable=pdf_var,
+        font=font_normal,
+        fg="#0f172a",
+        bg=bg_color,
+        activebackground=bg_color,
+        selectcolor=bg_color
+    )
+    cb_pdf.pack(anchor="w", padx=12)
+
+    cb_docx = tk.Checkbutton(
+        content_frame,
+        text="خروجی Word (.docx)",
+        variable=docx_var,
+        font=font_normal,
+        fg="#0f172a",
+        bg=bg_color,
+        activebackground=bg_color,
+        selectcolor=bg_color
+    )
+    cb_docx.pack(anchor="w", padx=12)
     
     # Action Buttons Frame
     btn_frame = tk.Frame(root, bg=bg_color, padx=16, pady=12)
@@ -2272,6 +2356,13 @@ def show_conversion_dialog(initial_files=None):
             btn_convert.config(text="شروع تبدیل")
 
     def on_convert():
+        if not pdf_var.get() and not docx_var.get():
+            messagebox.showwarning(
+                "عدم انتخاب فرمت خروجی",
+                "لطفاً حداقل یکی از گزینه‌های خروجی (PDF یا Word) را انتخاب نمایید."
+            )
+            return
+
         if not current_files:
             root.withdraw()
             files = filedialog.askopenfilenames(
@@ -2285,6 +2376,8 @@ def show_conversion_dialog(initial_files=None):
             
         selected_options['engine'] = engine_var.get()
         selected_options['target'] = target_var.get()
+        selected_options['export_docx'] = docx_var.get()
+        selected_options['export_pdf'] = pdf_var.get()
         selected_options['files'] = list(current_files)
         root.destroy()
         
@@ -2343,10 +2436,16 @@ def show_conversion_dialog(initial_files=None):
     root.geometry(f"{req_w}x{req_h}+{x}+{y}")
     
     root.mainloop()
-    return selected_options['engine'], selected_options['target'], selected_options['files']
+    return (
+        selected_options['engine'],
+        selected_options['target'],
+        selected_options['files'],
+        selected_options['export_docx'],
+        selected_options['export_pdf']
+    )
 
 def main():
-    engine, target, target_files, is_gui_requested = parse_cli_args(sys.argv)
+    engine, target, target_files, is_gui_requested, export_docx, export_pdf = parse_cli_args(sys.argv)
     
     if engine is None:
         print("\nmd_Converter — Markdown to Professional DOCX & Vector PDF Converter")
@@ -2357,6 +2456,10 @@ def main():
         print("    --engine=word        Use Classic Office Word COM Automation")
         print("    --target=mobile      Mobile & Tablet viewport optimization (155x235mm, Default)")
         print("    --target=a4          Standard Desktop A4 print format (210x297mm)")
+        print("    --docx-only          Generate Word (DOCX) only")
+        print("    --pdf-only           Generate Vector PDF only")
+        print("    --no-docx            Do not generate Word (DOCX)")
+        print("    --no-pdf             Do not generate PDF")
         print("    --gui                Open interactive GUI settings dialog")
         print("    -h, --help           Show this help message\n")
         return
@@ -2366,24 +2469,33 @@ def main():
     # If --gui requested or no files passed as arguments, open interactive GUI settings dialog
     if is_gui_requested or not target_files:
         is_gui = True
-        gui_engine, gui_target, gui_files = show_conversion_dialog(initial_files=target_files)
+        gui_engine, gui_target, gui_files, gui_docx, gui_pdf = show_conversion_dialog(initial_files=target_files)
         if not gui_files:
             print("[md_Converter] Operation cancelled. Exiting.")
             return
         engine = gui_engine
         target = gui_target
         target_files = gui_files
+        export_docx = gui_docx
+        export_pdf = gui_pdf
 
     successful = []
     for fpath in target_files:
-        out_docx, out_pdf = convert_markdown_file(fpath, engine=engine, target=target)
-        if out_docx:
+        out_docx, out_pdf = convert_markdown_file(
+            fpath, engine=engine, target=target, export_docx=export_docx, export_pdf=export_pdf
+        )
+        if out_docx or out_pdf:
             successful.append((fpath, out_docx, out_pdf))
             
     print("\n" + "="*50)
     print(f"Completed! {len(successful)} of {len(target_files)} file(s) converted successfully.")
     for orig, docx_f, pdf_f in successful:
-        print(f" - {os.path.basename(orig)} -> {os.path.basename(docx_f)}" + (f", {os.path.basename(pdf_f)}" if pdf_f else ""))
+        out_parts = []
+        if docx_f:
+            out_parts.append(os.path.basename(docx_f))
+        if pdf_f:
+            out_parts.append(os.path.basename(pdf_f))
+        print(f" - {os.path.basename(orig)} -> {', '.join(out_parts) if out_parts else 'None'}")
     print("="*50 + "\n")
     
     if is_gui and successful:
@@ -2393,8 +2505,13 @@ def main():
             root.attributes('-topmost', True)
             if len(successful) == 1:
                 _, d, p = successful[0]
-                p_name = os.path.basename(p) if p else "N/A"
-                msg = f"تبدیل فایل با موفقیت انجام شد!\n\nDOCX: {os.path.basename(d)}\nPDF:  {p_name}\n\nفایل‌ها در پوشه اصلی ذخیره شدند."
+                lines = []
+                if d:
+                    lines.append(f"Word: {os.path.basename(d)}")
+                if p:
+                    lines.append(f"PDF:  {os.path.basename(p)}")
+                out_summary = "\n".join(lines) if lines else "بدون خروجی"
+                msg = f"تبدیل فایل با موفقیت انجام شد!\n\n{out_summary}\n\nفایل‌ها در پوشه اصلی ذخیره شدند."
             else:
                 msg = f"تبدیل با موفقیت برای {len(successful)} فایل انجام شد!\n\nفایل‌ها در پوشه اصلی ذخیره شدند."
             messagebox.showinfo("md_Converter — Success", msg)
