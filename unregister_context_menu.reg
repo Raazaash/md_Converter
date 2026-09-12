@@ -1,0 +1,17 @@
+Windows Registry Editor Version 5.00
+
+; ====================================================================
+; Remove md_Converter Context Menu from .md and .markdown
+; ====================================================================
+
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_1_Quick]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_2_A4]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_3_GUI]
+
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_1_Quick]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_2_A4]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_3_GUI]
+
+[-HKEY_CURRENT_USER\Software\Classes\md_Converter.Menu]

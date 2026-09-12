@@ -45,7 +45,15 @@ if %EXIT_CODE% NEQ 0 (
     exit /b %EXIT_CODE%
 )
 
-if not "%~1"=="" (
-    echo.
-    pause
+set "HAS_GUI=0"
+for %%a in (%*) do (
+    if /i "%%~a"=="--gui" set "HAS_GUI=1"
 )
+
+if %HAS_GUI% EQU 0 (
+    if not "%~1"=="" (
+        echo.
+        pause
+    )
+)
+

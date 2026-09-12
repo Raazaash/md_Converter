@@ -12,13 +12,25 @@ import re
 import subprocess
 import tkinter as tk
 from tkinter import filedialog, messagebox
-from PIL import Image as PILImage
+from PIL import Image as PILImage, ImageChops
 
-# Ensure console supports UTF-8 on Windows
+# Ensure console supports UTF-8 on Windows and enable Per-Monitor DPI Awareness
 if sys.platform.startswith('win'):
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
         sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
+    try:
+        import ctypes
+        try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                ctypes.windll.user32.SetProcessDPIAware()
     except Exception:
         pass
 
@@ -86,7 +98,7 @@ def is_rtl_text(text):
         
     return rtl_count > 0
 
-def set_run_fonts(run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT):
+def set_run_fonts(run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=None):
     run.font.name = latin_font
     rPr = run._r.get_or_add_rPr()
     rFonts = rPr.find(qn('w:rFonts'))
@@ -100,12 +112,34 @@ def set_run_fonts(run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT):
         rFonts.set(qn('w:hAnsi'), latin_font)
         rFonts.set(qn('w:cs'), cs_font)
         rPr.append(rFonts)
+    if is_rtl:
+        if rPr.find(qn('w:rtl')) is None:
+            rPr.append(parse_xml(r'<w:rtl %s/>' % nsdecls('w')))
 
-def apply_rtl_if_needed(paragraph, text):
+def set_paragraph_bottom_border(pPr, color="999999", sz="6", space="2"):
+    # According to ECMA-376 schema, pBdr must precede shd, tabs, bidi, spacing, ind, and jc
+    pBdr = parse_xml(r'<w:pBdr %s><w:bottom w:val="single" w:sz="%s" w:space="%s" w:color="%s"/></w:pBdr>' % (nsdecls('w'), sz, space, color))
+    for tag in (qn('w:shd'), qn('w:tabs'), qn('w:bidi'), qn('w:spacing'), qn('w:ind'), qn('w:jc'), qn('w:rPr')):
+        existing = pPr.find(tag)
+        if existing is not None:
+            existing.addprevious(pBdr)
+            return
+    pPr.append(pBdr)
+
+def apply_rtl_if_needed(paragraph, text, align=None):
     if is_rtl_text(text):
         pPr = paragraph._p.get_or_add_pPr()
-        pPr.append(parse_xml(r'<w:bidi %s/>' % nsdecls('w')))
-        paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        # Ensure <w:bidi/> precedes spacing, ind, and jc for ECMA-376 schema compliance
+        if pPr.find(qn('w:bidi')) is None:
+            bidi_elem = parse_xml(r'<w:bidi %s/>' % nsdecls('w'))
+            for tag in (qn('w:adjustRightInd'), qn('w:snapToGrid'), qn('w:spacing'), qn('w:ind'), qn('w:contextualSpacing'), qn('w:mirrorIndents'), qn('w:suppressOverlap'), qn('w:jc'), qn('w:textDirection'), qn('w:rPr'), qn('w:sectPr')):
+                existing = pPr.find(tag)
+                if existing is not None:
+                    existing.addprevious(bidi_elem)
+                    break
+            else:
+                pPr.append(bidi_elem)
+        paragraph.alignment = align if align is not None else WD_ALIGN_PARAGRAPH.RIGHT
         paragraph.paragraph_format.line_spacing = 1.25
         return True
     return False
@@ -120,7 +154,8 @@ def add_formatted_text(paragraph, text, base_font=DEFAULT_LATIN_FONT, cs_font=DE
         r'~~.*?~~|'                # Strikethrough
         r'`.*?`|'                  # Inline code
         r'\$[^$]+?\$|'             # Inline math
-        r'\[.*?\]\(.*?\))'         # Link [text](url)
+        r'\[.*?\]\(.*?\)|'         # Link [text](url)
+        r'\[[^\]\(\)\n]{2,30}\])'  # Pill badge [Keyword]
     )
     
     tokens = pattern.split(text)
@@ -129,7 +164,8 @@ def add_formatted_text(paragraph, text, base_font=DEFAULT_LATIN_FONT, cs_font=DE
             continue
             
         r = paragraph.add_run()
-        set_run_fonts(r, latin_font=base_font, cs_font=cs_font)
+        token_is_rtl = is_rtl or is_rtl_text(token)
+        set_run_fonts(r, latin_font=base_font, cs_font=cs_font, is_rtl=token_is_rtl)
         r.font.size = base_size
         
         # Link: [text](url)
@@ -141,6 +177,32 @@ def add_formatted_text(paragraph, text, base_font=DEFAULT_LATIN_FONT, cs_font=DE
                 r.underline = True
             else:
                 r.text = token
+        # Automatic Pill Badges: [Keyword]
+        elif token.startswith('[') and token.endswith(']') and len(token) > 2:
+            tag_text = token[1:-1].strip()
+            lower = tag_text.lower()
+            if any(k in tag_text for k in ('اولویت اول', 'فوری', 'ضروری', 'بحرانی', 'خطر')) or any(k in lower for k in ('high', 'urgent', 'danger', 'critical', 'p0', 'p1', 'priority 1')):
+                bg_hex = "FEE2E2"
+                text_rgb = RGBColor(153, 27, 27)
+            elif any(k in tag_text for k in ('تکمیل', 'انجام شده', 'پیشنهادی', 'موفق', 'تایید')) or any(k in lower for k in ('done', 'success', 'recommended', 'ok', 'resolved')):
+                bg_hex = "DCFCE7"
+                text_rgb = RGBColor(22, 101, 52)
+            elif any(k in tag_text for k in ('مهم', 'هشدار', 'اولویت دوم', 'متوسط')) or any(k in lower for k in ('warning', 'medium', 'caution', 'p2')):
+                bg_hex = "FEF3C7"
+                text_rgb = RGBColor(146, 64, 14)
+            elif any(k in tag_text for k in ('اطلاعیه', 'جدید', 'در حال انجام', 'بررسی')) or any(k in lower for k in ('info', 'new', 'in progress', 'active', 'note', 'primary')):
+                bg_hex = "DBEAFE"
+                text_rgb = RGBColor(30, 64, 175)
+            else:
+                bg_hex = "F1F5F9"
+                text_rgb = RGBColor(51, 65, 85)
+                
+            r.text = f" {tag_text} "
+            r.bold = True
+            r.font.size = Pt(base_size.pt * 0.88)
+            r.font.color.rgb = text_rgb
+            rPr = r._r.get_or_add_rPr()
+            rPr.append(parse_xml(r'<w:shd %s w:fill="%s"/>' % (nsdecls('w'), bg_hex)))
         # Bold Italic
         elif (token.startswith('***') and token.endswith('***')) or (token.startswith('___') and token.endswith('___')):
             r.text = token[3:-3]
@@ -176,7 +238,7 @@ def add_formatted_text(paragraph, text, base_font=DEFAULT_LATIN_FONT, cs_font=DE
         else:
             r.text = token
 
-def parse_table_alignments(sep_line):
+def parse_table_alignments(sep_line, is_rtl=False):
     parts = [c.strip() for c in sep_line.strip('|').split('|')]
     aligns = []
     for p in parts:
@@ -185,30 +247,73 @@ def parse_table_alignments(sep_line):
         if has_left and has_right:
             aligns.append(WD_ALIGN_PARAGRAPH.CENTER)
         elif has_right:
-            aligns.append(WD_ALIGN_PARAGRAPH.RIGHT)
+            aligns.append(WD_ALIGN_PARAGRAPH.LEFT if is_rtl else WD_ALIGN_PARAGRAPH.RIGHT)
         elif has_left:
-            aligns.append(WD_ALIGN_PARAGRAPH.LEFT)
+            aligns.append(WD_ALIGN_PARAGRAPH.RIGHT if is_rtl else WD_ALIGN_PARAGRAPH.LEFT)
         else:
             aligns.append(None)
     return aligns
 
-def parse_markdown_to_docx(md_content, output_docx_path):
+def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
     doc = docx.Document()
     base_dir = os.path.dirname(os.path.abspath(output_docx_path))
+    doc_is_rtl = is_rtl_text(md_content[:2500])
     
-    # Configure A4 page and standard formal margins
+    # Configure page dimensions and margins based on target preset
+    if target == "mobile":
+        page_w = 15.5
+        page_h = 23.5
+        m_top = 1.4
+        m_bot = 1.6
+        m_left = 1.2
+        m_right = 1.2
+    else:  # a4
+        page_w = 21.0
+        page_h = 29.7
+        m_top = 2.2
+        m_bot = 2.0
+        m_left = 2.0
+        m_right = 2.0
+        
+    usable_w = page_w - m_left - m_right
+    
+    if doc_is_rtl:
+        try:
+            normal_style = doc.styles['Normal']
+            rPr = normal_style._element.get_or_add_rPr()
+            rFonts = rPr.find(qn('w:rFonts'))
+            if rFonts is None:
+                rFonts = parse_xml(r'<w:rFonts %s w:ascii="%s" w:hAnsi="%s" w:cs="%s"/>' % (nsdecls('w'), DEFAULT_LATIN_FONT, DEFAULT_LATIN_FONT, DEFAULT_CS_FONT))
+                rPr.append(rFonts)
+            else:
+                rFonts.set(qn('w:cs'), DEFAULT_CS_FONT)
+            if rPr.find(qn('w:rtl')) is None:
+                rPr.append(parse_xml(r'<w:rtl %s/>' % nsdecls('w')))
+        except Exception:
+            pass
+
     for section in doc.sections:
-        section.page_width = Cm(21.0)
-        section.page_height = Cm(29.7)
-        section.top_margin = Cm(2.2)
-        section.bottom_margin = Cm(2.0)
-        section.left_margin = Cm(2.0)
-        section.right_margin = Cm(2.0)
+        section.page_width = Cm(page_w)
+        section.page_height = Cm(page_h)
+        section.top_margin = Cm(m_top)
+        section.bottom_margin = Cm(m_bot)
+        section.left_margin = Cm(m_left)
+        section.right_margin = Cm(m_right)
+        
+        if doc_is_rtl:
+            sectPr = section._sectPr
+            if sectPr.find(qn('w:bidi')) is None:
+                bidi_sec = parse_xml(r'<w:bidi %s/>' % nsdecls('w'))
+                dg = sectPr.find(qn('w:docGrid'))
+                if dg is not None:
+                    dg.addprevious(bidi_sec)
+                else:
+                    sectPr.append(bidi_sec)
         
         # Footer with page number
         footer = section.footer
         f_p = footer.paragraphs[0]
-        f_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        f_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT if doc_is_rtl else WD_ALIGN_PARAGRAPH.LEFT
         f_run = f_p.add_run()
         fld1 = parse_xml(r'<w:fldSimple %s w:instr="PAGE"/>' % nsdecls('w'))
         fld2 = parse_xml(r'<w:fldSimple %s w:instr="NUMPAGES"/>' % nsdecls('w'))
@@ -217,7 +322,7 @@ def parse_markdown_to_docx(md_content, output_docx_path):
         f_run2 = f_p.add_run()
         f_run2._r.append(fld2)
         for r in f_p.runs:
-            set_run_fonts(r, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
+            set_run_fonts(r, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=doc_is_rtl)
             r.font.size = Pt(9)
             r.font.color.rgb = RGBColor(128, 128, 128)
             
@@ -227,6 +332,8 @@ def parse_markdown_to_docx(md_content, output_docx_path):
     
     in_code_block = False
     code_block_lines = []
+    code_block_lang = ""
+    is_first_h1 = True
     
     while i < n:
         line = lines[i]
@@ -238,37 +345,122 @@ def parse_markdown_to_docx(md_content, output_docx_path):
                 in_code_block = False
                 code_text = "\n".join(code_block_lines)
                 code_block_lines = []
+                is_mermaid = (code_block_lang == 'mermaid')
                 
-                tbl = doc.add_table(rows=1, cols=1)
-                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-                cell = tbl.cell(0, 0)
-                cell.width = Cm(17.0)
-                tcPr = cell._tc.get_or_add_tcPr()
-                shd = parse_xml(r'<w:shd %s w:fill="F6F8FA"/>' % nsdecls('w'))
-                tcBorders = parse_xml(
-                    r'<w:tcBorders %s>'
-                    r'  <w:top w:val="single" w:sz="4" w:space="0" w:color="D0D7DE"/>'
-                    r'  <w:left w:val="single" w:sz="4" w:space="0" w:color="D0D7DE"/>'
-                    r'  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="D0D7DE"/>'
-                    r'  <w:right w:val="single" w:sz="4" w:space="0" w:color="D0D7DE"/>'
-                    r'</w:tcBorders>' % nsdecls('w')
-                )
-                tcPr.append(shd)
-                tcPr.append(tcBorders)
-                
-                cp = cell.paragraphs[0]
-                cp.paragraph_format.space_before = Pt(3)
-                cp.paragraph_format.space_after = Pt(3)
-                cp.paragraph_format.line_spacing = 1.1
-                r_c = cp.add_run(code_text)
-                r_c.font.name = "Consolas"
-                r_c.font.size = Pt(9.5)
-                
-                sp = doc.add_paragraph()
-                sp.paragraph_format.space_before = Pt(0)
-                sp.paragraph_format.space_after = Pt(4)
+                if is_mermaid:
+                    temp_png = os.path.join(base_dir, f"_temp_m_{i}.png")
+                    png_success = render_mermaid_to_png(code_text, temp_png)
+                    if png_success and os.path.isfile(temp_png):
+                        try:
+                            tbl = doc.add_table(rows=1, cols=1)
+                            tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                            cell = tbl.cell(0, 0)
+                            cell.width = Cm(usable_w)
+                            tcPr = cell._tc.get_or_add_tcPr()
+                            shd = parse_xml(r'<w:shd %s w:fill="FFFFFF"/>' % nsdecls('w'))
+                            tcBorders = parse_xml(
+                                r'<w:tcBorders %s>'
+                                r'  <w:top w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>'
+                                r'  <w:left w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>'
+                                r'  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>'
+                                r'  <w:right w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>'
+                                r'</w:tcBorders>' % nsdecls('w')
+                            )
+                            tcPr.append(shd)
+                            tcPr.append(tcBorders)
+                            
+                            cp = cell.paragraphs[0]
+                            cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                            cp.paragraph_format.space_before = Pt(6)
+                            cp.paragraph_format.space_after = Pt(2)
+                            
+                            with PILImage.open(temp_png) as im:
+                                w_px, _ = im.size
+                            max_img_w = min(usable_w - 0.6, (w_px / 96.0) * 2.54)
+                            max_img_w = max(min(max_img_w, usable_w - 0.6), 5.0)
+                            
+                            r_img = cp.add_run()
+                            r_img.add_picture(temp_png, width=Cm(max_img_w))
+                            
+                            p_cap = cell.add_paragraph()
+                            p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                            p_cap.paragraph_format.space_before = Pt(2)
+                            p_cap.paragraph_format.space_after = Pt(6)
+                            cap_text = "دیاگرام فرآیند (Mermaid Flowchart)" if doc_is_rtl else "Process Diagram (Mermaid Flowchart)"
+                            r_cap = p_cap.add_run(cap_text)
+                            r_cap.font.size = Pt(8.5)
+                            r_cap.font.color.rgb = RGBColor(100, 116, 139)
+                            r_cap.italic = True
+                            set_run_fonts(r_cap, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
+                        finally:
+                            if os.path.isfile(temp_png):
+                                try:
+                                    os.remove(temp_png)
+                                except Exception:
+                                    pass
+                    else:
+                        tbl = doc.add_table(rows=1, cols=1)
+                        tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                        cell = tbl.cell(0, 0)
+                        cell.width = Cm(usable_w)
+                        tcPr = cell._tc.get_or_add_tcPr()
+                        shd = parse_xml(r'<w:shd %s w:fill="F0F9FF"/>' % nsdecls('w'))
+                        tcBorders = parse_xml(
+                            r'<w:tcBorders %s>'
+                            r'  <w:top w:val="single" w:sz="4" w:space="0" w:color="BAE6FD"/>'
+                            r'  <w:left w:val="single" w:sz="16" w:space="0" w:color="0284C7"/>'
+                            r'  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="BAE6FD"/>'
+                            r'  <w:right w:val="single" w:sz="4" w:space="0" w:color="BAE6FD"/>'
+                            r'</w:tcBorders>' % nsdecls('w')
+                        )
+                        tcPr.append(shd)
+                        tcPr.append(tcBorders)
+                        
+                        cp = cell.paragraphs[0]
+                        cp.paragraph_format.space_before = Pt(4)
+                        cp.paragraph_format.space_after = Pt(4)
+                        cp.paragraph_format.line_spacing = 1.1
+                        
+                        head_text = "[دیاگرام فرآیند]" if doc_is_rtl else "[Mermaid Diagram]"
+                        r_head = cp.add_run(head_text + "\n")
+                        set_run_fonts(r_head, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
+                        r_head.bold = True
+                        r_head.font.size = Pt(9.5)
+                        r_head.font.color.rgb = RGBColor(2, 132, 199)
+                        
+                        r_c = cp.add_run(code_text)
+                        r_c.font.name = "Consolas"
+                        r_c.font.size = Pt(9.0)
+                else:
+                    tbl = doc.add_table(rows=1, cols=1)
+                    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                    cell = tbl.cell(0, 0)
+                    cell.width = Cm(usable_w)
+                    tcPr = cell._tc.get_or_add_tcPr()
+                    shd = parse_xml(r'<w:shd %s w:fill="0F172A"/>' % nsdecls('w'))
+                    tcBorders = parse_xml(
+                        r'<w:tcBorders %s>'
+                        r'  <w:top w:val="single" w:sz="4" w:space="0" w:color="334155"/>'
+                        r'  <w:left w:val="single" w:sz="12" w:space="0" w:color="38BDF8"/>'
+                        r'  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="334155"/>'
+                        r'  <w:right w:val="single" w:sz="4" w:space="0" w:color="334155"/>'
+                        r'</w:tcBorders>' % nsdecls('w')
+                    )
+                    tcPr.append(shd)
+                    tcPr.append(tcBorders)
+                    
+                    cp = cell.paragraphs[0]
+                    cp.paragraph_format.space_before = Pt(4)
+                    cp.paragraph_format.space_after = Pt(4)
+                    cp.paragraph_format.line_spacing = 1.15
+                    
+                    r_c = cp.add_run(code_text)
+                    r_c.font.name = "Consolas"
+                    r_c.font.size = Pt(9.0)
+                    r_c.font.color.rgb = RGBColor(248, 250, 252)
             else:
                 in_code_block = True
+                code_block_lang = stripped[3:].strip().lower()
                 code_block_lines = []
             i += 1
             continue
@@ -326,9 +518,9 @@ def parse_markdown_to_docx(md_content, output_docx_path):
                         if not isinstance(dpi, (int, float)) or dpi <= 0:
                             dpi = 96
                         w_cm = (w_px / dpi) * 2.54
-                        target_width = Cm(min(w_cm, 16.0))
+                        target_width = Cm(min(w_cm, usable_w - 0.5))
                 except Exception:
-                    target_width = Cm(15.0)
+                    target_width = Cm(usable_w - 0.5)
                     
                 run_img = p_img.add_run()
                 run_img.add_picture(full_img_path, width=target_width)
@@ -360,9 +552,53 @@ def parse_markdown_to_docx(md_content, output_docx_path):
             level = len(heading_match.group(1))
             heading_text = heading_match.group(2).strip()
             
+            if level == 1 and is_first_h1:
+                is_first_h1 = False
+                is_h1_rtl = is_rtl_text(heading_text)
+                tbl = doc.add_table(rows=1, cols=1)
+                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                if is_h1_rtl:
+                    tbl._tbl.tblPr.append(OxmlElement('w:bidiVisual'))
+                cell = tbl.cell(0, 0)
+                cell.width = Cm(usable_w)
+                tcPr = cell._tc.get_or_add_tcPr()
+                shd = parse_xml(r'<w:shd %s w:fill="0F172A"/>' % nsdecls('w'))
+                tcBorders = parse_xml(
+                    r'<w:tcBorders %s>'
+                    r'  <w:top w:val="single" w:sz="6" w:space="0" w:color="1E293B"/>'
+                    r'  <w:left w:val="single" w:sz="6" w:space="0" w:color="1E293B"/>'
+                    r'  <w:bottom w:val="single" w:sz="6" w:space="0" w:color="1E293B"/>'
+                    r'  <w:right w:val="single" w:sz="6" w:space="0" w:color="1E293B"/>'
+                    r'</w:tcBorders>' % nsdecls('w')
+                )
+                tcPr.append(shd)
+                tcPr.append(tcBorders)
+                
+                cp = cell.paragraphs[0]
+                cp.paragraph_format.space_before = Pt(6)
+                cp.paragraph_format.space_after = Pt(6)
+                cp.paragraph_format.line_spacing = 1.3
+                apply_rtl_if_needed(cp, heading_text, align=WD_ALIGN_PARAGRAPH.RIGHT if is_h1_rtl else WD_ALIGN_PARAGRAPH.LEFT)
+                
+                badge_text = "سند اجرایی و فنی" if is_h1_rtl else "EXECUTIVE TECHNICAL REPORT"
+                r_badge = cp.add_run(f"■  {badge_text}\n")
+                r_badge.bold = True
+                r_badge.font.size = Pt(8.5)
+                r_badge.font.color.rgb = RGBColor(147, 197, 253)
+                set_run_fonts(r_badge, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=is_h1_rtl)
+                
+                r_title = cp.add_run(heading_text)
+                r_title.bold = True
+                r_title.font.size = Pt(15.5)
+                r_title.font.color.rgb = RGBColor(255, 255, 255)
+                set_run_fonts(r_title, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=is_h1_rtl)
+                
+                i += 1
+                continue
+            
             p = doc.add_paragraph()
             p.paragraph_format.keep_with_next = True
-            is_rtl = apply_rtl_if_needed(p, heading_text)
+            is_rtl = is_rtl_text(heading_text)
             
             sizes = {1: Pt(16), 2: Pt(13), 3: Pt(11.5), 4: Pt(11), 5: Pt(10.5), 6: Pt(10)}
             spaces_before = {1: Pt(16), 2: Pt(13), 3: Pt(10), 4: Pt(8), 5: Pt(6), 6: Pt(6)}
@@ -372,8 +608,12 @@ def parse_markdown_to_docx(md_content, output_docx_path):
             p.paragraph_format.space_after = spaces_after.get(level, Pt(3))
             
             if level <= 2:
-                pBdr = parse_xml(r'<w:pBdr %s><w:bottom w:val="single" w:sz="6" w:space="2" w:color="999999"/></w:pBdr>' % nsdecls('w'))
-                p._p.get_or_add_pPr().append(pBdr)
+                set_paragraph_bottom_border(p._p.get_or_add_pPr(), color="999999", sz="6", space="2")
+                
+            if is_rtl:
+                apply_rtl_if_needed(p, heading_text, align=WD_ALIGN_PARAGRAPH.RIGHT)
+            else:
+                p.alignment = WD_ALIGN_PARAGRAPH.LEFT
                 
             add_formatted_text(p, heading_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=sizes.get(level, Pt(11)), is_rtl=is_rtl)
             for r in p.runs:
@@ -388,33 +628,115 @@ def parse_markdown_to_docx(md_content, output_docx_path):
             while i < n and lines[i].strip().startswith('>'):
                 bq_lines.append(re.sub(r'^>\s?', '', lines[i].strip()))
                 i += 1
-            bq_text = " ".join(bq_lines)
+                
+            first_line = bq_lines[0].strip() if bq_lines else ""
+            callout_match = re.match(r'^\[!(NOTE|INFO|WARNING|CAUTION|DANGER|TIP)\]\s*(.*)$', first_line, re.IGNORECASE)
             
-            tbl = doc.add_table(rows=1, cols=1)
-            tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-            cell = tbl.cell(0, 0)
-            cell.width = Cm(17.0)
-            tcPr = cell._tc.get_or_add_tcPr()
-            shd = parse_xml(r'<w:shd %s w:fill="F9F9F9"/>' % nsdecls('w'))
-            tcBorders = parse_xml(
-                r'<w:tcBorders %s>'
-                r'  <w:left w:val="single" w:sz="18" w:space="0" w:color="0066CC"/>'
-                r'  <w:top w:val="none"/>'
-                r'  <w:bottom w:val="none"/>'
-                r'  <w:right w:val="none"/>'
-                r'</w:tcBorders>' % nsdecls('w')
-            )
-            tcPr.append(shd)
-            tcPr.append(tcBorders)
-            
-            p = cell.paragraphs[0]
-            p.paragraph_format.space_before = Pt(3)
-            p.paragraph_format.space_after = Pt(3)
-            p.paragraph_format.line_spacing = 1.2
-            is_rtl = apply_rtl_if_needed(p, bq_text)
-            add_formatted_text(p, bq_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(10.5), is_rtl=is_rtl)
-            for r in p.runs:
-                r.italic = True
+            if callout_match:
+                ctype = callout_match.group(1).upper()
+                rest = callout_match.group(2).strip()
+                body_lines = ([rest] if rest else []) + bq_lines[1:]
+                
+                callout_styles = {
+                    'NOTE': {'bg': 'EFF6FF', 'bdr': '2563EB', 'title_en': 'NOTE', 'title_fa': 'یادداشت', 'rgb': RGBColor(37, 99, 235)},
+                    'INFO': {'bg': 'EFF6FF', 'bdr': '2563EB', 'title_en': 'INFORMATION', 'title_fa': 'اطلاعیه', 'rgb': RGBColor(37, 99, 235)},
+                    'WARNING': {'bg': 'FFFBEB', 'bdr': 'D97706', 'title_en': 'WARNING', 'title_fa': 'هشدار', 'rgb': RGBColor(217, 119, 6)},
+                    'CAUTION': {'bg': 'FEF2F2', 'bdr': 'DC2626', 'title_en': 'CAUTION', 'title_fa': 'احتیاط', 'rgb': RGBColor(220, 38, 38)},
+                    'DANGER': {'bg': 'FEF2F2', 'bdr': 'DC2626', 'title_en': 'DANGER', 'title_fa': 'خطر', 'rgb': RGBColor(220, 38, 38)},
+                    'TIP': {'bg': 'F0FDF4', 'bdr': '16A34A', 'title_en': 'TIP', 'title_fa': 'نکته کاربردی', 'rgb': RGBColor(22, 163, 74)},
+                }
+                cfg = callout_styles.get(ctype, callout_styles['NOTE'])
+                
+                full_body = " ".join(body_lines)
+                is_callout_rtl = is_rtl_text(full_body) if full_body else doc_is_rtl
+                
+                tbl = doc.add_table(rows=1, cols=1)
+                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                if is_callout_rtl:
+                    tbl._tbl.tblPr.append(OxmlElement('w:bidiVisual'))
+                cell = tbl.cell(0, 0)
+                cell.width = Cm(usable_w)
+                tcPr = cell._tc.get_or_add_tcPr()
+                shd = parse_xml(r'<w:shd %s w:fill="%s"/>' % (nsdecls('w'), cfg['bg']))
+                
+                if is_callout_rtl:
+                    tcBorders = parse_xml(
+                        r'<w:tcBorders %s>'
+                        r'  <w:top w:val="none"/>'
+                        r'  <w:left w:val="none"/>'
+                        r'  <w:bottom w:val="none"/>'
+                        r'  <w:right w:val="single" w:sz="20" w:space="0" w:color="%s"/>'
+                        r'</w:tcBorders>' % (nsdecls('w'), cfg['bdr'])
+                    )
+                else:
+                    tcBorders = parse_xml(
+                        r'<w:tcBorders %s>'
+                        r'  <w:top w:val="none"/>'
+                        r'  <w:left w:val="single" w:sz="20" w:space="0" w:color="%s"/>'
+                        r'  <w:bottom w:val="none"/>'
+                        r'  <w:right w:val="none"/>'
+                        r'</w:tcBorders>' % (nsdecls('w'), cfg['bdr'])
+                    )
+                tcPr.append(shd)
+                tcPr.append(tcBorders)
+                
+                cp = cell.paragraphs[0]
+                cp.paragraph_format.space_before = Pt(4)
+                cp.paragraph_format.space_after = Pt(3)
+                cp.paragraph_format.line_spacing = 1.2
+                apply_rtl_if_needed(cp, full_body, align=WD_ALIGN_PARAGRAPH.JUSTIFY if is_callout_rtl else None)
+                
+                title_lbl = cfg['title_fa'] if is_callout_rtl else cfg['title_en']
+                r_title = cp.add_run(f"■  {title_lbl}\n")
+                r_title.bold = True
+                r_title.font.size = Pt(9.5)
+                r_title.font.color.rgb = cfg['rgb']
+                set_run_fonts(r_title, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=is_callout_rtl)
+                
+                add_formatted_text(cp, full_body, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(10.5), is_rtl=is_callout_rtl)
+            else:
+                bq_text = " ".join(bq_lines)
+                is_bq_rtl = is_rtl_text(bq_text)
+                
+                tbl = doc.add_table(rows=1, cols=1)
+                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                if is_bq_rtl:
+                    tbl._tbl.tblPr.append(OxmlElement('w:bidiVisual'))
+                cell = tbl.cell(0, 0)
+                cell.width = Cm(usable_w)
+                tcPr = cell._tc.get_or_add_tcPr()
+                shd = parse_xml(r'<w:shd %s w:fill="F8FAFC"/>' % nsdecls('w'))
+                
+                bdr_color = "0284C7"
+                if is_bq_rtl:
+                    tcBorders = parse_xml(
+                        r'<w:tcBorders %s>'
+                        r'  <w:top w:val="none"/>'
+                        r'  <w:left w:val="none"/>'
+                        r'  <w:bottom w:val="none"/>'
+                        r'  <w:right w:val="single" w:sz="18" w:space="0" w:color="%s"/>'
+                        r'</w:tcBorders>' % (nsdecls('w'), bdr_color)
+                    )
+                else:
+                    tcBorders = parse_xml(
+                        r'<w:tcBorders %s>'
+                        r'  <w:top w:val="none"/>'
+                        r'  <w:left w:val="single" w:sz="18" w:space="0" w:color="%s"/>'
+                        r'  <w:bottom w:val="none"/>'
+                        r'  <w:right w:val="none"/>'
+                        r'</w:tcBorders>' % (nsdecls('w'), bdr_color)
+                    )
+                tcPr.append(shd)
+                tcPr.append(tcBorders)
+                
+                p = cell.paragraphs[0]
+                p.paragraph_format.space_before = Pt(3)
+                p.paragraph_format.space_after = Pt(3)
+                p.paragraph_format.line_spacing = 1.2
+                apply_rtl_if_needed(p, bq_text, align=WD_ALIGN_PARAGRAPH.JUSTIFY if is_bq_rtl else None)
+                add_formatted_text(p, bq_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(10.5), is_rtl=is_bq_rtl)
+                for r in p.runs:
+                    r.italic = True
             continue
             
         # 6. Tables (| col 1 | col 2 |)
@@ -427,23 +749,26 @@ def parse_markdown_to_docx(md_content, output_docx_path):
             if len(table_lines) >= 2:
                 clean_rows = []
                 col_aligns = []
+                sep_raw = None
                 for tline in table_lines:
                     if re.match(r'^\|(?:\s*:?-+:?\s*\|)+$', tline):
-                        col_aligns = parse_table_alignments(tline)
+                        sep_raw = tline
                         continue
                     cols = [c.strip() for c in tline.strip('|').split('|')]
                     clean_rows.append(cols)
                     
                 if clean_rows:
+                    has_table_rtl = doc_is_rtl or any(is_rtl_text(c) for row in clean_rows for c in row)
+                    if sep_raw:
+                        col_aligns = parse_table_alignments(sep_raw, is_rtl=has_table_rtl)
                     num_cols = max(len(row) for row in clean_rows)
                     tbl = doc.add_table(rows=len(clean_rows), cols=num_cols)
                     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
                     
-                    has_table_rtl = any(is_rtl_text(c) for row in clean_rows for c in row)
                     if has_table_rtl:
                         tbl._tbl.tblPr.append(OxmlElement('w:bidiVisual'))
                     
-                    col_width = Cm(17.0 / num_cols)
+                    col_width = Cm(usable_w / num_cols)
                     for r_idx, row_data in enumerate(clean_rows):
                         row = tbl.rows[r_idx]
                         is_header = (r_idx == 0)
@@ -454,15 +779,16 @@ def parse_markdown_to_docx(md_content, output_docx_path):
                             cell.width = col_width
                             
                             tcPr = cell._tc.get_or_add_tcPr()
-                            shd_color = "EAEAEA" if is_header else ("FBFBFB" if r_idx % 2 == 1 else "FFFFFF")
+                            shd_color = "0F172A" if is_header else ("F8FAFC" if r_idx % 2 == 1 else "FFFFFF")
                             shd = parse_xml(r'<w:shd %s w:fill="%s"/>' % (nsdecls('w'), shd_color))
+                            bdr_color = "334155" if is_header else "E2E8F0"
                             tcBorders = parse_xml(
                                 r'<w:tcBorders %s>'
-                                r'  <w:top w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/>'
-                                r'  <w:left w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/>'
-                                r'  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/>'
-                                r'  <w:right w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/>'
-                                r'</w:tcBorders>' % nsdecls('w')
+                                r'  <w:top w:val="single" w:sz="4" w:space="0" w:color="%s"/>'
+                                r'  <w:left w:val="single" w:sz="4" w:space="0" w:color="%s"/>'
+                                r'  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="%s"/>'
+                                r'  <w:right w:val="single" w:sz="4" w:space="0" w:color="%s"/>'
+                                r'</w:tcBorders>' % (nsdecls('w'), bdr_color, bdr_color, bdr_color, bdr_color)
                             )
                             tcPr.append(shd)
                             tcPr.append(tcBorders)
@@ -470,26 +796,28 @@ def parse_markdown_to_docx(md_content, output_docx_path):
                             cp = cell.paragraphs[0]
                             cp.paragraph_format.space_before = Pt(3)
                             cp.paragraph_format.space_after = Pt(3)
-                            cp.paragraph_format.line_spacing = 1.2
-                            is_rtl = apply_rtl_if_needed(cp, val)
+                            cp.paragraph_format.line_spacing = 1.15
+                            is_cell_rtl = is_rtl_text(val) if val else has_table_rtl
                             
-                            if c_idx < len(col_aligns) and col_aligns[c_idx] is not None:
-                                cp.alignment = col_aligns[c_idx]
-                            elif is_header:
+                            if is_header:
                                 cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                            elif is_rtl:
+                            elif c_idx < len(col_aligns) and col_aligns[c_idx] == WD_ALIGN_PARAGRAPH.CENTER:
+                                cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                            elif is_cell_rtl:
                                 cp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                            elif c_idx < len(col_aligns) and col_aligns[c_idx] is not None:
+                                cp.alignment = col_aligns[c_idx]
                             else:
                                 cp.alignment = WD_ALIGN_PARAGRAPH.LEFT
                                 
-                            add_formatted_text(cp, val, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(10), is_rtl=is_rtl)
+                            if is_cell_rtl:
+                                apply_rtl_if_needed(cp, val if val else "متن", align=cp.alignment)
+                                
+                            add_formatted_text(cp, val, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(9.5 if is_header else 10), is_rtl=is_cell_rtl)
                             if is_header:
                                 for r in cp.runs:
                                     r.bold = True
-                    
-                    sp = doc.add_paragraph()
-                    sp.paragraph_format.space_before = Pt(0)
-                    sp.paragraph_format.space_after = Pt(4)
+                                    r.font.color.rgb = RGBColor(255, 255, 255)
             continue
             
         # 7. Task Lists (- [ ] or - [x])
@@ -501,17 +829,23 @@ def parse_markdown_to_docx(md_content, output_docx_path):
             item_text = task_match.group(3).strip()
             
             p = doc.add_paragraph()
-            p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
+            is_rtl = is_rtl_text(item_text)
+            if is_rtl:
+                p.paragraph_format.right_indent = Cm(0.7 + 0.5 * indent_level)
+                apply_rtl_if_needed(p, item_text, align=WD_ALIGN_PARAGRAPH.RIGHT)
+            else:
+                p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
+                p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                
             p.paragraph_format.space_before = Pt(1)
             p.paragraph_format.space_after = Pt(3)
             p.paragraph_format.line_spacing = 1.2
             
             box_run = p.add_run("☑  " if checked else "☐  ")
             box_run.bold = True
-            set_run_fonts(box_run, latin_font="Arial", cs_font=DEFAULT_CS_FONT)
+            set_run_fonts(box_run, latin_font="Arial", cs_font=DEFAULT_CS_FONT, is_rtl=is_rtl)
             box_run.font.size = Pt(11)
             
-            is_rtl = apply_rtl_if_needed(p, item_text)
             add_formatted_text(p, item_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
             i += 1
             continue
@@ -524,17 +858,23 @@ def parse_markdown_to_docx(md_content, output_docx_path):
             item_text = list_match.group(2).strip()
             
             p = doc.add_paragraph()
-            p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
+            is_rtl = is_rtl_text(item_text)
+            if is_rtl:
+                p.paragraph_format.right_indent = Cm(0.7 + 0.5 * indent_level)
+                apply_rtl_if_needed(p, item_text, align=WD_ALIGN_PARAGRAPH.RIGHT)
+            else:
+                p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
+                p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                
             p.paragraph_format.space_before = Pt(1)
             p.paragraph_format.space_after = Pt(3)
             p.paragraph_format.line_spacing = 1.2
             
             bullet_run = p.add_run("•  ")
             bullet_run.bold = True
-            set_run_fonts(bullet_run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
+            set_run_fonts(bullet_run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=is_rtl)
             bullet_run.font.size = Pt(11)
             
-            is_rtl = apply_rtl_if_needed(p, item_text)
             add_formatted_text(p, item_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
             i += 1
             continue
@@ -548,17 +888,23 @@ def parse_markdown_to_docx(md_content, output_docx_path):
             item_text = num_match.group(3).strip()
             
             p = doc.add_paragraph()
-            p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
+            is_rtl = is_rtl_text(item_text)
+            if is_rtl:
+                p.paragraph_format.right_indent = Cm(0.7 + 0.5 * indent_level)
+                apply_rtl_if_needed(p, item_text, align=WD_ALIGN_PARAGRAPH.RIGHT)
+            else:
+                p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
+                p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                
             p.paragraph_format.space_before = Pt(1)
             p.paragraph_format.space_after = Pt(3)
             p.paragraph_format.line_spacing = 1.2
             
             num_run = p.add_run(f"{num_str} ")
             num_run.bold = True
-            set_run_fonts(num_run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
+            set_run_fonts(num_run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=is_rtl)
             num_run.font.size = Pt(11)
             
-            is_rtl = apply_rtl_if_needed(p, item_text)
             add_formatted_text(p, item_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
             i += 1
             continue
@@ -568,8 +914,10 @@ def parse_markdown_to_docx(md_content, output_docx_path):
         p.paragraph_format.space_before = Pt(0)
         p.paragraph_format.space_after = Pt(5)
         p.paragraph_format.line_spacing = 1.2
-        is_rtl = apply_rtl_if_needed(p, stripped)
-        if not is_rtl:
+        is_rtl = is_rtl_text(stripped)
+        if is_rtl:
+            apply_rtl_if_needed(p, stripped, align=WD_ALIGN_PARAGRAPH.JUSTIFY)
+        else:
             p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
             
         add_formatted_text(p, stripped, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
@@ -653,6 +1001,120 @@ def find_headless_browser():
             return p
             
     return None
+
+def render_mermaid_to_png(diagram_code, output_png_path):
+    """
+    Renders a Mermaid diagram to a clean, cropped PNG using headless Chromium.
+    Returns True if rendering succeeded, False otherwise.
+    """
+    browser_exe = find_headless_browser()
+    if not browser_exe:
+        return False
+        
+    local_mermaid = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mermaid.min.js")
+    if os.path.isfile(local_mermaid):
+        script_src = "file:///" + local_mermaid.replace("\\", "/")
+    else:
+        script_src = "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"
+        
+    abs_png = os.path.abspath(output_png_path)
+    temp_html = abs_png + ".m_temp.html"
+    raw_screenshot = abs_png + ".raw.png"
+    
+    html_content = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 24px;
+    background: #ffffff;
+    display: inline-block;
+    font-family: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif;
+  }}
+  .mermaid {{
+    display: inline-block;
+    background: #ffffff;
+    text-align: center;
+  }}
+  .mermaid svg {{
+    max-width: none !important;
+    font-family: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif !important;
+  }}
+</style>
+<script src="{script_src}"></script>
+<script>
+  mermaid.initialize({{
+    startOnLoad: true,
+    theme: 'neutral',
+    fontFamily: 'Vazirmatn, "Segoe UI", Tahoma, sans-serif',
+    flowchart: {{ curve: 'basis', htmlLabels: true }},
+    themeVariables: {{
+      primaryColor: '#e0f2fe',
+      primaryBorderColor: '#0284c7',
+      primaryTextColor: '#0f172a',
+      lineColor: '#475569',
+      secondaryColor: '#f1f5f9',
+      tertiaryColor: '#f8fafc'
+    }}
+  }});
+</script>
+</head>
+<body>
+<div class="mermaid">
+{diagram_code}
+</div>
+</body>
+</html>"""
+
+    try:
+        with open(temp_html, "w", encoding="utf-8") as f:
+            f.write(html_content)
+            
+        cmd = [
+            browser_exe,
+            "--headless",
+            "--disable-gpu",
+            "--hide-scrollbars",
+            "--window-size=1600,1200",
+            "--allow-file-access-from-files",
+            "--virtual-time-budget=2500",
+            f"--screenshot={raw_screenshot}",
+            temp_html
+        ]
+        res = subprocess.run(cmd, capture_output=True, timeout=20)
+        if res.returncode == 0 and os.path.isfile(raw_screenshot):
+            im = PILImage.open(raw_screenshot)
+            bg = PILImage.new(im.mode, im.size, (255, 255, 255))
+            diff = ImageChops.difference(im.convert("RGB"), bg)
+            bbox = diff.getbbox()
+            if bbox:
+                pad = 16
+                crop_box = (
+                    max(0, bbox[0] - pad),
+                    max(0, bbox[1] - pad),
+                    min(im.size[0], bbox[2] + pad),
+                    min(im.size[1], bbox[3] + pad)
+                )
+                cropped = im.crop(crop_box)
+                cropped.save(abs_png)
+            else:
+                im.save(abs_png)
+            return True
+        return False
+    except Exception as e:
+        print(f"    [!] Mermaid PNG render notice: {e}")
+        return False
+    finally:
+        for p in (temp_html, raw_screenshot):
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
 
 def _format_html_inlines(text):
     """Formats markdown inlines into rich HTML with strict bi-directional isolation and badge support."""
@@ -761,8 +1223,15 @@ def _render_html_table(table_lines):
             html.append("<tr>")
             
         for c_idx, cell in enumerate(r):
+            is_c_rtl = is_rtl_text(cell) if cell else has_rtl
             align = None
-            if c_idx < len(alignments) and alignments[c_idx]:
+            if idx == 0:
+                align = 'center'
+            elif c_idx < len(alignments) and alignments[c_idx] == 'center':
+                align = 'center'
+            elif is_c_rtl:
+                align = 'right'
+            elif c_idx < len(alignments) and alignments[c_idx]:
                 align = alignments[c_idx]
             
             style_parts = []
@@ -770,7 +1239,7 @@ def _render_html_table(table_lines):
                 style_parts.append(f"text-align: {align};")
                 
             style_attr = f' style="{" ".join(style_parts)}"' if style_parts else ""
-            cell_dir = ' dir="rtl"' if is_rtl_text(cell) else ' dir="ltr"'
+            cell_dir = ' dir="rtl"' if is_c_rtl else ' dir="ltr"'
             html.append(f'<{tag}{style_attr}{cell_dir}>{_format_html_inlines(cell)}</{tag}>')
             
         html.append("</tr>")
@@ -879,6 +1348,7 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     n = len(lines)
     html_body = []
     h1_encountered = False
+    has_mermaid = False
 
     while i < n:
         line = lines[i]
@@ -898,8 +1368,9 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
                 i += 1
             continue
             
-        # 1. Code block fence
+        # 1. Code block fence (supports standard code and Mermaid diagrams)
         if stripped.startswith('```'):
+            fence_lang = stripped[3:].strip().lower()
             code_lines = []
             i += 1
             while i < n and not lines[i].strip().startswith('```'):
@@ -907,8 +1378,14 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
                 i += 1
             if i < n:
                 i += 1
-            code_text = "\n".join(code_lines).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-            html_body.append(f"<pre><code>{code_text}</code></pre>")
+                
+            if fence_lang == 'mermaid':
+                has_mermaid = True
+                diagram_code = "\n".join(code_lines).strip()
+                html_body.append(f'<div class="mermaid-wrap"><pre class="mermaid">\n{diagram_code}\n</pre></div>')
+            else:
+                code_text = "\n".join(code_lines).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+                html_body.append(f"<pre><code>{code_text}</code></pre>")
             continue
             
         # 2. Horizontal rule
@@ -1024,6 +1501,32 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     doc_is_rtl = is_rtl_text(md_content)
     doc_dir = "rtl" if doc_is_rtl else "ltr"
     doc_lang = "fa" if doc_is_rtl else "en"
+
+    mermaid_script = ""
+    if has_mermaid:
+        local_mermaid = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mermaid.min.js")
+        if os.path.isfile(local_mermaid):
+            script_src = "file:///" + local_mermaid.replace("\\", "/")
+        else:
+            script_src = "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"
+            
+        mermaid_script = f"""<script src="{script_src}"></script>
+<script>
+  mermaid.initialize({{
+    startOnLoad: true,
+    theme: 'neutral',
+    fontFamily: 'Vazirmatn, "Segoe UI", Tahoma, sans-serif',
+    flowchart: {{ curve: 'basis', htmlLabels: true }},
+    themeVariables: {{
+      primaryColor: '#e0f2fe',
+      primaryBorderColor: '#0284c7',
+      primaryTextColor: '#0f172a',
+      lineColor: '#475569',
+      secondaryColor: '#f1f5f9',
+      tertiaryColor: '#f8fafc'
+    }}
+  }});
+</script>"""
 
     full_html = f"""<!DOCTYPE html>
 <html dir="{doc_dir}" lang="{doc_lang}">
@@ -1332,6 +1835,15 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     font-weight: bold;
   }}
   
+  /* Global Scrollbar Suppression for PDF Print */
+  *::-webkit-scrollbar,
+  ::-webkit-scrollbar {{
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
+    background: transparent !important;
+  }}
+
   /* Code Blocks & Inline Code */
   pre {{
     background: #0f172a;
@@ -1339,9 +1851,12 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     padding: 12px 14px;
     border-radius: 8px;
     font-family: 'Consolas', 'Cascadia Code', monospace;
-    font-size: 8.8pt;
+    font-size: 8.5pt;
     line-height: 1.5;
-    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    word-wrap: break-word;
+    overflow: hidden;
     direction: ltr !important;
     text-align: left !important;
     unicode-bidi: isolate !important;
@@ -1356,6 +1871,8 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     border: none !important;
     font-size: inherit !important;
     display: block;
+    white-space: pre-wrap;
+    word-break: break-word;
   }}
   code {{
     font-family: 'Consolas', 'Cascadia Code', monospace;
@@ -1410,10 +1927,42 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     color: #2563eb;
     text-decoration: underline;
   }}
+  
+  /* Mermaid Diagram Container */
+  .mermaid-wrap {{
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 16px 14px;
+    margin: 18px 0;
+    page-break-inside: avoid;
+    overflow: hidden;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+  }}
+  .mermaid {{
+    text-align: center;
+    direction: ltr !important;
+    unicode-bidi: isolate !important;
+    margin: 0;
+    padding: 0;
+    background: transparent !important;
+    border: none !important;
+    font-family: inherit;
+    width: 100%;
+  }}
+  .mermaid svg {{
+    max-width: 100% !important;
+    height: auto !important;
+    font-family: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif !important;
+  }}
 </style>
 </head>
 <body>
 {''.join(html_body)}
+{mermaid_script}
 </body>
 </html>"""
 
@@ -1467,7 +2016,7 @@ def convert_markdown_file(input_file, engine="graphic", target="mobile"):
         
     # 1. Generate DOCX (Kept intact for users requiring editable Word output)
     print(f" -> Generating DOCX: {os.path.basename(out_docx)}...")
-    parse_markdown_to_docx(md_text, out_docx)
+    parse_markdown_to_docx(md_text, out_docx, target=target)
     print("    [OK] DOCX generated successfully.")
     
     # 2. Generate PDF using decoupled pipeline
@@ -1494,12 +2043,13 @@ def convert_markdown_file(input_file, engine="graphic", target="mobile"):
 
 def parse_cli_args(argv):
     """
-    Parses CLI flags (--engine, --target) and collects file paths.
-    Returns: (engine, target, files) or (None, None, None) on help.
+    Parses CLI flags (--engine, --target, --gui) and collects file paths.
+    Returns: (engine, target, files, is_gui) or (None, None, None, False) on help.
     """
     engine = "graphic"
     target = "mobile"
     files = []
+    is_gui = False
     
     i = 1
     while i < len(argv):
@@ -1509,9 +2059,11 @@ def parse_cli_args(argv):
             continue
             
         if arg in ('-h', '--help', '/?'):
-            return None, None, None
+            return None, None, None, False
             
-        if arg.startswith('--target='):
+        if arg == '--gui':
+            is_gui = True
+        elif arg.startswith('--target='):
             val = arg.split('=', 1)[1].strip().lower()
             if val in ('mobile', 'a4'):
                 target = val
@@ -1536,13 +2088,15 @@ def parse_cli_args(argv):
                 print(f"[Warning] File not found or ignored: {arg}")
         i += 1
         
-    return engine, target, files
+    return engine, target, files, is_gui
 
-def show_conversion_dialog():
+def show_conversion_dialog(initial_files=None):
     """
-    Interactive modal dialog when launched without arguments.
-    Allows user to select PDF Theme and Page Format, then pick file(s).
+    Interactive modal dialog.
+    Allows user to select PDF Theme and Page Format, then start conversion.
+    If initial_files is provided, displays the target file and button says 'شروع تبدیل'.
     """
+    current_files = [os.path.abspath(f) for f in initial_files] if initial_files else []
     selected_options = {'engine': 'graphic', 'target': 'mobile', 'files': []}
     
     root = tk.Tk()
@@ -1556,12 +2110,6 @@ def show_conversion_dialog():
     
     root.configure(bg=bg_color)
     
-    w, h = 480, 420
-    sw = root.winfo_screenwidth()
-    sh = root.winfo_screenheight()
-    x = (sw - w) // 2
-    y = (sh - h) // 2
-    root.geometry(f"{w}x{h}+{x}+{y}")
     
     font_title = ("Segoe UI", 12, "bold")
     font_bold = ("Segoe UI", 10, "bold")
@@ -1593,11 +2141,45 @@ def show_conversion_dialog():
     # Content Frame
     content_frame = tk.Frame(root, bg=bg_color, padx=16, pady=12)
     content_frame.pack(fill="both", expand=True)
+
+    # Selected File Preview Card
+    file_card = tk.Frame(content_frame, bg="#ffffff", highlightbackground="#cbd5e1", highlightthickness=1, padx=12, pady=10)
+    file_card.pack(fill="x", pady=(0, 10))
+
+    file_tag_row = tk.Frame(file_card, bg="#ffffff")
+    file_tag_row.pack(fill="x")
+
+    lbl_file_tag = tk.Label(
+        file_tag_row,
+        text="فایل هدف:",
+        font=font_bold,
+        fg="#475569",
+        bg="#ffffff"
+    )
+    lbl_file_tag.pack(side="left")
+
+    def format_display_name(file_list):
+        if not file_list:
+            return "هیچ فایلی انتخاب نشده است."
+        if len(file_list) == 1:
+            return os.path.basename(file_list[0])
+        return f"{len(file_list)} فایل مارک‌دان انتخاب شده"
+
+    lbl_file_name = tk.Label(
+        file_card,
+        text=format_display_name(current_files),
+        font=("Segoe UI", 9, "bold" if current_files else "normal"),
+        fg="#1e40af" if current_files else "#94a3b8",
+        bg="#ffffff",
+        wraplength=440,
+        justify="left"
+    )
+    lbl_file_name.pack(anchor="w", pady=(3, 0))
     
     # 1. Engine / Theme Selection
     lbl_engine = tk.Label(
         content_frame,
-        text="موتور و قالب PDF (PDF Theme / Engine):",
+        text="موتور و قالب تبدیل (Engine):",
         font=font_bold,
         fg=text_color,
         bg=bg_color
@@ -1607,7 +2189,7 @@ def show_conversion_dialog():
     engine_var = tk.StringVar(value="graphic")
     rb_eng1 = tk.Radiobutton(
         content_frame,
-        text="Modern Graphic (پیشنهادی - مدرن و گرافیکی)",
+        text="Modern Graphic (مدرن و گرافیکی - پیشنهادی)",
         variable=engine_var,
         value="graphic",
         font=font_normal,
@@ -1634,17 +2216,17 @@ def show_conversion_dialog():
     # 2. Target Page Format Selection
     lbl_target = tk.Label(
         content_frame,
-        text="ابعاد و فرمت صفحه (Page Format):",
+        text="ابعاد و قطع صفحه (Format):",
         font=font_bold,
         fg=text_color,
         bg=bg_color
     )
-    lbl_target.pack(anchor="w", pady=(12, 2))
+    lbl_target.pack(anchor="w", pady=(10, 2))
     
     target_var = tk.StringVar(value="mobile")
     rb_tar1 = tk.Radiobutton(
         content_frame,
-        text="Mobile & Tablet (بهینه موبایل و تبلت - ۱۵۵×۲۳۵ میلی‌متر)",
+        text="Mobile & Tablet (۱۵۵×۲۳۵ میلی‌متر - بهینه موبایل و تبلت)",
         variable=target_var,
         value="mobile",
         font=font_normal,
@@ -1672,43 +2254,77 @@ def show_conversion_dialog():
     btn_frame = tk.Frame(root, bg=bg_color, padx=16, pady=12)
     btn_frame.pack(fill="x", side="bottom")
     
-    def on_convert():
+    def on_choose_different_files():
         root.withdraw()
         files = filedialog.askopenfilenames(
             title="انتخاب فایل‌های مارک‌دان جهت تبدیل",
             filetypes=[("Markdown Files", "*.md;*.markdown"), ("All Files", "*.*")]
         )
+        root.deiconify()
         if files:
-            selected_options['engine'] = engine_var.get()
-            selected_options['target'] = target_var.get()
-            selected_options['files'] = list(files)
-            root.destroy()
-        else:
-            root.deiconify()
+            current_files.clear()
+            current_files.extend(files)
+            lbl_file_name.config(
+                text=format_display_name(current_files),
+                fg="#1e40af",
+                font=("Segoe UI", 9, "bold")
+            )
+            btn_convert.config(text="شروع تبدیل")
+
+    def on_convert():
+        if not current_files:
+            root.withdraw()
+            files = filedialog.askopenfilenames(
+                title="انتخاب فایل‌های مارک‌دان جهت تبدیل",
+                filetypes=[("Markdown Files", "*.md;*.markdown"), ("All Files", "*.*")]
+            )
+            if not files:
+                root.deiconify()
+                return
+            current_files.extend(files)
             
+        selected_options['engine'] = engine_var.get()
+        selected_options['target'] = target_var.get()
+        selected_options['files'] = list(current_files)
+        root.destroy()
+        
     def on_cancel():
         root.destroy()
         
     btn_convert = tk.Button(
         btn_frame,
-        text="انتخاب فایل(ها) و شروع تبدیل...",
+        text="شروع تبدیل" if current_files else "انتخاب فایل(ها) و شروع تبدیل...",
         command=on_convert,
         bg=accent_blue,
         fg="#ffffff",
         font=font_bold,
         relief="flat",
-        padx=14,
+        padx=16,
         pady=6,
         cursor="hand2"
     )
     btn_convert.pack(side="right")
+
+    btn_change = tk.Button(
+        btn_frame,
+        text="انتخاب فایل دیگر...",
+        command=on_choose_different_files,
+        bg="#e2e8f0",
+        fg="#334155",
+        font=font_normal,
+        relief="flat",
+        padx=10,
+        pady=6,
+        cursor="hand2"
+    )
+    btn_change.pack(side="right", padx=(0, 8))
     
     btn_cancel = tk.Button(
         btn_frame,
         text="انصراف",
         command=on_cancel,
-        bg="#e2e8f0",
-        fg="#334155",
+        bg="#f1f5f9",
+        fg="#64748b",
         font=font_normal,
         relief="flat",
         padx=12,
@@ -1717,11 +2333,20 @@ def show_conversion_dialog():
     )
     btn_cancel.pack(side="left")
     
+    root.update_idletasks()
+    req_w = max(root.winfo_reqwidth(), 520)
+    req_h = root.winfo_reqheight()
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    x = (sw - req_w) // 2
+    y = (sh - req_h) // 2
+    root.geometry(f"{req_w}x{req_h}+{x}+{y}")
+    
     root.mainloop()
     return selected_options['engine'], selected_options['target'], selected_options['files']
 
 def main():
-    engine, target, target_files = parse_cli_args(sys.argv)
+    engine, target, target_files, is_gui_requested = parse_cli_args(sys.argv)
     
     if engine is None:
         print("\nmd_Converter — Markdown to Professional DOCX & Vector PDF Converter")
@@ -1732,17 +2357,18 @@ def main():
         print("    --engine=word        Use Classic Office Word COM Automation")
         print("    --target=mobile      Mobile & Tablet viewport optimization (155x235mm, Default)")
         print("    --target=a4          Standard Desktop A4 print format (210x297mm)")
+        print("    --gui                Open interactive GUI settings dialog")
         print("    -h, --help           Show this help message\n")
         return
 
     is_gui = False
     
-    # If no files passed as arguments, open interactive GUI settings dialog
-    if not target_files:
+    # If --gui requested or no files passed as arguments, open interactive GUI settings dialog
+    if is_gui_requested or not target_files:
         is_gui = True
-        gui_engine, gui_target, gui_files = show_conversion_dialog()
+        gui_engine, gui_target, gui_files = show_conversion_dialog(initial_files=target_files)
         if not gui_files:
-            print("[md_Converter] No file selected. Exiting.")
+            print("[md_Converter] Operation cancelled. Exiting.")
             return
         engine = gui_engine
         target = gui_target
@@ -1768,9 +2394,9 @@ def main():
             if len(successful) == 1:
                 _, d, p = successful[0]
                 p_name = os.path.basename(p) if p else "N/A"
-                msg = f"Conversion completed successfully!\n\nDOCX: {os.path.basename(d)}\nPDF:  {p_name}\n\nSaved to the original file directory."
+                msg = f"تبدیل فایل با موفقیت انجام شد!\n\nDOCX: {os.path.basename(d)}\nPDF:  {p_name}\n\nفایل‌ها در پوشه اصلی ذخیره شدند."
             else:
-                msg = f"Conversion completed successfully for {len(successful)} file(s)!\n\nSaved to their original directories."
+                msg = f"تبدیل با موفقیت برای {len(successful)} فایل انجام شد!\n\nفایل‌ها در پوشه اصلی ذخیره شدند."
             messagebox.showinfo("md_Converter — Success", msg)
             root.destroy()
         except Exception:

@@ -1,0 +1,24 @@
+Windows Registry Editor Version 5.00
+
+; ====================================================================
+; md_Converter Windows Explorer Context Menu (Single Dedicated Item)
+; ====================================================================
+
+; --- .md Extension ---
+
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter]
+@="تبدیل مارک‌دان (md_Converter)"
+"Icon"="C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\python.exe,0"
+
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter\command]
+@="\"D:\\Apps\\_Other_Tools\\md_Converter\\run_md_Converter.bat\" --gui \"%1\""
+
+
+; --- .markdown Extension ---
+
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter]
+@="تبدیل مارک‌دان (md_Converter)"
+"Icon"="C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\python.exe,0"
+
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter\command]
+@="\"D:\\Apps\\_Other_Tools\\md_Converter\\run_md_Converter.bat\" --gui \"%1\""
