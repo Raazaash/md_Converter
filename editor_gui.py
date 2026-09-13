@@ -597,6 +597,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       direction: rtl;
       line-height: 1.85;
       font-family: var(--font-persian);
+      position: relative;
     }
 
     /* Preview Markdown Styling */
@@ -998,6 +999,42 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     let debounceTimer = null;
     const tableWidths = {};
 
+    // Setup marked custom renderer for block-aware data-line tracking
+    if (window.marked && typeof window.marked.use === 'function') {
+      window.marked.use({
+        renderer: {
+          heading(t) {
+            const html = window.marked.Renderer.prototype.heading.call(this, t);
+            return t.line !== undefined ? html.replace(/^<h([1-6])/, `<h$1 data-line="${t.line}"`) : html;
+          },
+          table(t) {
+            const html = window.marked.Renderer.prototype.table.call(this, t);
+            return t.line !== undefined ? html.replace(/^<table/, `<table data-line="${t.line}"`) : html;
+          },
+          code(t) {
+            const html = window.marked.Renderer.prototype.code.call(this, t);
+            return t.line !== undefined ? html.replace(/^<pre/, `<pre data-line="${t.line}"`) : html;
+          },
+          blockquote(t) {
+            const html = window.marked.Renderer.prototype.blockquote.call(this, t);
+            return t.line !== undefined ? html.replace(/^<blockquote/, `<blockquote data-line="${t.line}"`) : html;
+          },
+          hr(t) {
+            const html = window.marked.Renderer.prototype.hr.call(this, t);
+            return t.line !== undefined ? html.replace(/^<hr/, `<hr data-line="${t.line}"`) : html;
+          },
+          paragraph(t) {
+            const html = window.marked.Renderer.prototype.paragraph.call(this, t);
+            return t.line !== undefined ? html.replace(/^<p/, `<p data-line="${t.line}"`) : html;
+          },
+          list(t) {
+            const html = window.marked.Renderer.prototype.list.call(this, t);
+            return t.line !== undefined ? html.replace(/^<(ul|ol)/, `<$1 data-line="${t.line}"`) : html;
+          }
+        }
+      });
+    }
+
     // --- Undo / Redo History Stack ---
     const historyStack = [];
     let historyIndex = -1;
@@ -1076,19 +1113,23 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       return div.innerHTML;
     }
 
-    // Process GitHub callouts and badges
+    // Process GitHub callouts and badges (preserving data-line markers)
     function enhanceMarkdownHTML(html) {
-      html = html.replace(/<blockquote>\s*<p>\s*\[!(NOTE|INFO)\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, t, content) => {
-        return `<div class="callout callout-note"><div class="callout-title">ℹ️ Note</div><p>${content}</p></div>`;
+      html = html.replace(/<blockquote(\s+data-line="[^"]*")?>\s*<p(\s+data-line="[^"]*")?>\s*\[!(NOTE|INFO)\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, bqLine, pLine, t, content) => {
+        const lineAttr = bqLine || pLine || '';
+        return `<div class="callout callout-note"${lineAttr}><div class="callout-title">ℹ️ Note</div><p>${content}</p></div>`;
       });
-      html = html.replace(/<blockquote>\s*<p>\s*\[!TIP\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, content) => {
-        return `<div class="callout callout-tip"><div class="callout-title">💡 Tip</div><p>${content}</p></div>`;
+      html = html.replace(/<blockquote(\s+data-line="[^"]*")?>\s*<p(\s+data-line="[^"]*")?>\s*\[!TIP\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, bqLine, pLine, content) => {
+        const lineAttr = bqLine || pLine || '';
+        return `<div class="callout callout-tip"${lineAttr}><div class="callout-title">💡 Tip</div><p>${content}</p></div>`;
       });
-      html = html.replace(/<blockquote>\s*<p>\s*\[!WARNING\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, content) => {
-        return `<div class="callout callout-warning"><div class="callout-title">⚠️ Warning</div><p>${content}</p></div>`;
+      html = html.replace(/<blockquote(\s+data-line="[^"]*")?>\s*<p(\s+data-line="[^"]*")?>\s*\[!WARNING\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, bqLine, pLine, content) => {
+        const lineAttr = bqLine || pLine || '';
+        return `<div class="callout callout-warning"${lineAttr}><div class="callout-title">⚠️ Warning</div><p>${content}</p></div>`;
       });
-      html = html.replace(/<blockquote>\s*<p>\s*\[!(CAUTION|DANGER)\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, t, content) => {
-        return `<div class="callout callout-caution"><div class="callout-title">🛑 Caution</div><p>${content}</p></div>`;
+      html = html.replace(/<blockquote(\s+data-line="[^"]*")?>\s*<p(\s+data-line="[^"]*")?>\s*\[!(CAUTION|DANGER)\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, bqLine, pLine, t, content) => {
+        const lineAttr = bqLine || pLine || '';
+        return `<div class="callout callout-caution"${lineAttr}><div class="callout-title">🛑 Caution</div><p>${content}</p></div>`;
       });
 
       html = html.replace(/\[(اولویت اول|مهم|ضروری|تکمیل|پیشنهادی|NEW|DONE|FIXED|IMPORTANT|NOTE)\]/g, '<span class="badge-pill">$1</span>');
@@ -1098,10 +1139,21 @@ EDITOR_HTML = r"""<!DOCTYPE html>
 
     function updatePreview() {
       const text = textarea.value;
-      if (window.marked && typeof window.marked.parse === 'function') {
+      if (window.marked) {
         try {
-          const rawHtml = window.marked.parse(text);
-          preview.innerHTML = enhanceMarkdownHTML(rawHtml);
+          if (typeof window.marked.lexer === 'function' && typeof window.marked.parser === 'function') {
+            const tokens = window.marked.lexer(text);
+            let line = 0;
+            for (let i = 0; i < tokens.length; i++) {
+              tokens[i].line = line;
+              line += (tokens[i].raw.match(/\n/g) || []).length;
+            }
+            const rawHtml = window.marked.parser(tokens);
+            preview.innerHTML = enhanceMarkdownHTML(rawHtml);
+          } else if (typeof window.marked.parse === 'function') {
+            const rawHtml = window.marked.parse(text);
+            preview.innerHTML = enhanceMarkdownHTML(rawHtml);
+          }
         } catch(e) {
           preview.innerHTML = `<pre style="white-space: pre-wrap;">${escapeHtml(text)}</pre>`;
         }
@@ -1113,6 +1165,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       }
       initTableResizers();
       updateStats();
+      syncPreviewToEditor();
     }
 
     function initTableResizers() {
@@ -1398,10 +1451,168 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       btnModeSplit.classList.toggle('active', mode === 'split');
       btnModeEditor.classList.toggle('active', mode === 'editor');
       btnModePreview.classList.toggle('active', mode === 'preview');
+      if (mode === 'split') {
+        syncPreviewToEditor();
+      }
     }
     btnModeSplit.addEventListener('click', () => setViewMode('split'));
     btnModeEditor.addEventListener('click', () => setViewMode('editor'));
     btnModePreview.addEventListener('click', () => setViewMode('preview'));
+
+    // --- Smart Block-Aware Two-Way Synchronized Scrolling ---
+    let scrollSource = null;
+    let scrollTimer = null;
+
+    function getEditorTotalLines() {
+      return (textarea.value.match(/\n/g) || []).length + 1;
+    }
+
+    function getPreviewMarkers() {
+      const els = preview.querySelectorAll('[data-line]');
+      const markers = [];
+      const previewRect = preview.getBoundingClientRect();
+      const previewTop = previewRect.top;
+      const currentScroll = preview.scrollTop;
+
+      for (let i = 0; i < els.length; i++) {
+        const el = els[i];
+        const line = parseFloat(el.getAttribute('data-line'));
+        if (!isNaN(line)) {
+          const rect = el.getBoundingClientRect();
+          const top = rect.top - previewTop + currentScroll;
+          markers.push({ line, top });
+        }
+      }
+      markers.sort((a, b) => a.line - b.line);
+      return markers;
+    }
+
+    function syncPreviewToEditor() {
+      if (scrollSource === preview) return;
+      if (workspace.classList.contains('mode-editor-only') || workspace.classList.contains('mode-preview-only')) return;
+
+      const totalLines = getEditorTotalLines();
+      const editorMax = textarea.scrollHeight - textarea.clientHeight;
+      const previewMax = preview.scrollHeight - preview.clientHeight;
+      if (editorMax <= 0 || previewMax <= 0 || totalLines <= 1) return;
+
+      // Current line at top of textarea viewport
+      const currentLine = (textarea.scrollTop / editorMax) * (totalLines - 1);
+      const markers = getPreviewMarkers();
+
+      if (!markers.length) {
+        preview.scrollTop = (textarea.scrollTop / editorMax) * previewMax;
+        return;
+      }
+
+      let targetTop = 0;
+      if (currentLine <= markers[0].line) {
+        if (markers[0].line <= 0) {
+          targetTop = 0;
+        } else {
+          targetTop = (currentLine / markers[0].line) * markers[0].top;
+        }
+      } else if (currentLine >= markers[markers.length - 1].line) {
+        const last = markers[markers.length - 1];
+        const remainingLines = (totalLines - 1) - last.line;
+        if (remainingLines <= 0) {
+          targetTop = previewMax;
+        } else {
+          const ratio = (currentLine - last.line) / remainingLines;
+          targetTop = last.top + ratio * (preview.scrollHeight - last.top);
+        }
+      } else {
+        let prev = markers[0];
+        let next = markers[markers.length - 1];
+        for (let i = 0; i < markers.length - 1; i++) {
+          if (markers[i].line <= currentLine && markers[i + 1].line > currentLine) {
+            prev = markers[i];
+            next = markers[i + 1];
+            break;
+          }
+        }
+        const lineSpan = next.line - prev.line;
+        const ratio = lineSpan > 0 ? (currentLine - prev.line) / lineSpan : 0;
+        targetTop = prev.top + ratio * (next.top - prev.top);
+      }
+
+      preview.scrollTop = Math.min(previewMax, Math.max(0, targetTop));
+    }
+
+    function syncEditorFromPreview() {
+      if (scrollSource === textarea) return;
+      if (workspace.classList.contains('mode-editor-only') || workspace.classList.contains('mode-preview-only')) return;
+
+      const totalLines = getEditorTotalLines();
+      const editorMax = textarea.scrollHeight - textarea.clientHeight;
+      const previewMax = preview.scrollHeight - preview.clientHeight;
+      if (editorMax <= 0 || previewMax <= 0 || totalLines <= 1) return;
+
+      const currentTop = preview.scrollTop;
+      const markers = getPreviewMarkers();
+
+      if (!markers.length) {
+        textarea.scrollTop = (currentTop / previewMax) * editorMax;
+        return;
+      }
+
+      let targetLine = 0;
+      if (currentTop <= markers[0].top) {
+        if (markers[0].top <= 0) {
+          targetLine = 0;
+        } else {
+          targetLine = (currentTop / markers[0].top) * markers[0].line;
+        }
+      } else if (currentTop >= markers[markers.length - 1].top) {
+        const last = markers[markers.length - 1];
+        const remainingPixels = preview.scrollHeight - last.top;
+        const ratio = remainingPixels > 0 ? (currentTop - last.top) / remainingPixels : 1;
+        targetLine = last.line + ratio * ((totalLines - 1) - last.line);
+      } else {
+        let prev = markers[0];
+        let next = markers[markers.length - 1];
+        for (let i = 0; i < markers.length - 1; i++) {
+          if (markers[i].top <= currentTop && markers[i + 1].top > currentTop) {
+            prev = markers[i];
+            next = markers[i + 1];
+            break;
+          }
+        }
+        const pixelSpan = next.top - prev.top;
+        const ratio = pixelSpan > 0 ? (currentTop - prev.top) / pixelSpan : 0;
+        targetLine = prev.line + ratio * (next.line - prev.line);
+      }
+
+      const targetScroll = (targetLine / (totalLines - 1)) * editorMax;
+      textarea.scrollTop = Math.min(editorMax, Math.max(0, targetScroll));
+    }
+
+    function handleEditorScroll() {
+      if (scrollSource && scrollSource !== textarea) return;
+      scrollSource = textarea;
+      clearTimeout(scrollTimer);
+
+      syncPreviewToEditor();
+
+      scrollTimer = setTimeout(() => {
+        scrollSource = null;
+      }, 50);
+    }
+
+    function handlePreviewScroll() {
+      if (scrollSource && scrollSource !== preview) return;
+      scrollSource = preview;
+      clearTimeout(scrollTimer);
+
+      syncEditorFromPreview();
+
+      scrollTimer = setTimeout(() => {
+        scrollSource = null;
+      }, 50);
+    }
+
+    textarea.addEventListener('scroll', handleEditorScroll, { passive: true });
+    preview.addEventListener('scroll', handlePreviewScroll, { passive: true });
 
     // Theme Toggle
     document.getElementById('btn-theme-toggle').addEventListener('click', () => {
