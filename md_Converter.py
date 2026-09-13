@@ -10,8 +10,6 @@ import os
 import sys
 import re
 import subprocess
-import tkinter as tk
-from tkinter import filedialog, messagebox
 from PIL import Image as PILImage, ImageChops
 
 # Ensure console supports UTF-8 on Windows and enable Per-Monitor DPI Awareness
@@ -2073,8 +2071,8 @@ def convert_markdown_file(input_file, engine="graphic", target="mobile", export_
 
 def parse_cli_args(argv):
     """
-    Parses CLI flags (--engine, --target, --gui, export options) and collects file paths.
-    Returns: (engine, target, files, is_gui, export_docx, export_pdf) or (None, None, None, False, False, False) on help.
+    Parses CLI flags (--engine, --target, --gui, --edit, export options) and collects file paths.
+    Returns: (engine, target, files, is_gui, export_docx, export_pdf, is_edit) or 7-tuple with None on help.
     """
     engine = "graphic"
     target = "mobile"
@@ -2082,6 +2080,7 @@ def parse_cli_args(argv):
     export_pdf = True
     files = []
     is_gui = False
+    is_edit = False
     
     i = 1
     while i < len(argv):
@@ -2091,10 +2090,17 @@ def parse_cli_args(argv):
             continue
             
         if arg in ('-h', '--help', '/?'):
-            return None, None, None, False, False, False
+            return None, None, None, False, False, False, False
             
         if arg == '--gui':
             is_gui = True
+        elif arg in ('--edit', '-e'):
+            is_edit = True
+        elif arg.startswith('--edit='):
+            is_edit = True
+            val = arg.split('=', 1)[1].strip().strip('"').strip("'")
+            if os.path.isfile(val):
+                files.append(os.path.abspath(val))
         elif arg.startswith('--target='):
             val = arg.split('=', 1)[1].strip().lower()
             if val in ('mobile', 'a4'):
@@ -2123,329 +2129,30 @@ def parse_cli_args(argv):
             export_docx = False
         elif arg in ('--no-pdf', '--without-pdf'):
             export_pdf = False
-        elif os.path.isfile(arg):
-            files.append(os.path.abspath(arg))
         else:
-            if not arg.startswith('--'):
-                print(f"[Warning] File not found or ignored: {arg}")
+            candidate = arg
+            if candidate.endswith('\\') and not os.path.exists(candidate):
+                candidate = candidate.rstrip('\\').strip(' "\'')
+            
+            if os.path.isfile(candidate):
+                files.append(os.path.abspath(candidate))
+            else:
+                remainder = " ".join(argv[i:]).strip().strip('"').strip("'")
+                if remainder.endswith('\\') and not os.path.exists(remainder):
+                    remainder = remainder.rstrip('\\').strip(' "\'')
+                if os.path.isfile(remainder):
+                    files.append(os.path.abspath(remainder))
+                    break
+                elif not arg.startswith('--'):
+                    print(f"[Warning] File not found or ignored: {arg}")
         i += 1
         
-    return engine, target, files, is_gui, export_docx, export_pdf
+    return engine, target, files, is_gui, export_docx, export_pdf, is_edit
 
-def show_conversion_dialog(initial_files=None):
-    """
-    Interactive modal dialog.
-    Allows user to select Output Formats, PDF Theme and Page Format, then start conversion.
-    If initial_files is provided, displays the target file and button says 'شروع تبدیل'.
-    """
-    current_files = [os.path.abspath(f) for f in initial_files] if initial_files else []
-    selected_options = {
-        'engine': 'graphic',
-        'target': 'mobile',
-        'export_docx': True,
-        'export_pdf': True,
-        'files': []
-    }
-    
-    root = tk.Tk()
-    root.title("md_Converter — تنظیمات تبدیل مارک‌دان")
-    root.resizable(False, False)
-    root.attributes('-topmost', True)
-    
-    bg_color = "#f8fafc"
-    text_color = "#0f172a"
-    accent_blue = "#2563eb"
-    
-    root.configure(bg=bg_color)
-    
-    font_title = ("Segoe UI", 12, "bold")
-    font_bold = ("Segoe UI", 10, "bold")
-    font_normal = ("Segoe UI", 9)
-    font_desc = ("Segoe UI", 8)
-    
-    # Header Banner
-    header_frame = tk.Frame(root, bg="#0f172a", padx=16, pady=12)
-    header_frame.pack(fill="x")
-    
-    lbl_title = tk.Label(
-        header_frame,
-        text="md_Converter — تبدیل مارک‌دان به Word و PDF",
-        font=font_title,
-        fg="#ffffff",
-        bg="#0f172a"
-    )
-    lbl_title.pack(anchor="w")
-    
-    lbl_subtitle = tk.Label(
-        header_frame,
-        text="موتور گرافیکی مدرن، وب تایپوگرافی فارسی و بهینه‌سازی موبایل/تبلت",
-        font=font_desc,
-        fg="#94a3b8",
-        bg="#0f172a"
-    )
-    lbl_subtitle.pack(anchor="w", pady=(2, 0))
-    
-    # Content Frame
-    content_frame = tk.Frame(root, bg=bg_color, padx=16, pady=12)
-    content_frame.pack(fill="both", expand=True)
 
-    # Selected File Preview Card
-    file_card = tk.Frame(content_frame, bg="#ffffff", highlightbackground="#cbd5e1", highlightthickness=1, padx=12, pady=10)
-    file_card.pack(fill="x", pady=(0, 10))
-
-    file_tag_row = tk.Frame(file_card, bg="#ffffff")
-    file_tag_row.pack(fill="x")
-
-    lbl_file_tag = tk.Label(
-        file_tag_row,
-        text="فایل هدف:",
-        font=font_bold,
-        fg="#475569",
-        bg="#ffffff"
-    )
-    lbl_file_tag.pack(side="left")
-
-    def format_display_name(file_list):
-        if not file_list:
-            return "هیچ فایلی انتخاب نشده است."
-        if len(file_list) == 1:
-            return os.path.basename(file_list[0])
-        return f"{len(file_list)} فایل مارک‌دان انتخاب شده"
-
-    lbl_file_name = tk.Label(
-        file_card,
-        text=format_display_name(current_files),
-        font=("Segoe UI", 9, "bold" if current_files else "normal"),
-        fg="#1e40af" if current_files else "#94a3b8",
-        bg="#ffffff",
-        wraplength=440,
-        justify="left"
-    )
-    lbl_file_name.pack(anchor="w", pady=(3, 0))
-    
-    # 1. Engine / Theme Selection
-    lbl_engine = tk.Label(
-        content_frame,
-        text="موتور و قالب تبدیل (Engine):",
-        font=font_bold,
-        fg=text_color,
-        bg=bg_color
-    )
-    lbl_engine.pack(anchor="w", pady=(4, 2))
-    
-    engine_var = tk.StringVar(value="graphic")
-    rb_eng1 = tk.Radiobutton(
-        content_frame,
-        text="Modern Graphic (مدرن و گرافیکی - پیشنهادی)",
-        variable=engine_var,
-        value="graphic",
-        font=font_normal,
-        fg="#1e40af",
-        bg=bg_color,
-        activebackground=bg_color,
-        selectcolor=bg_color
-    )
-    rb_eng1.pack(anchor="w", padx=12)
-    
-    rb_eng2 = tk.Radiobutton(
-        content_frame,
-        text="Classic Office (اداری کلاسیک Word)",
-        variable=engine_var,
-        value="word",
-        font=font_normal,
-        fg="#475569",
-        bg=bg_color,
-        activebackground=bg_color,
-        selectcolor=bg_color
-    )
-    rb_eng2.pack(anchor="w", padx=12)
-    
-    # 2. Target Page Format Selection
-    lbl_target = tk.Label(
-        content_frame,
-        text="ابعاد و قطع صفحه (Format):",
-        font=font_bold,
-        fg=text_color,
-        bg=bg_color
-    )
-    lbl_target.pack(anchor="w", pady=(10, 2))
-    
-    target_var = tk.StringVar(value="mobile")
-    rb_tar1 = tk.Radiobutton(
-        content_frame,
-        text="Mobile & Tablet (۱۵۵×۲۳۵ میلی‌متر - بهینه موبایل و تبلت)",
-        variable=target_var,
-        value="mobile",
-        font=font_normal,
-        fg="#1e40af",
-        bg=bg_color,
-        activebackground=bg_color,
-        selectcolor=bg_color
-    )
-    rb_tar1.pack(anchor="w", padx=12)
-    
-    rb_tar2 = tk.Radiobutton(
-        content_frame,
-        text="A4 Print (استاندارد چاپی A4)",
-        variable=target_var,
-        value="a4",
-        font=font_normal,
-        fg="#475569",
-        bg=bg_color,
-        activebackground=bg_color,
-        selectcolor=bg_color
-    )
-    rb_tar2.pack(anchor="w", padx=12)
-
-    # 3. Output Formats Selection
-    lbl_outputs = tk.Label(
-        content_frame,
-        text="فرمت‌های خروجی مورد نظر (Outputs):",
-        font=font_bold,
-        fg=text_color,
-        bg=bg_color
-    )
-    lbl_outputs.pack(anchor="w", pady=(10, 2))
-
-    pdf_var = tk.BooleanVar(value=True)
-    docx_var = tk.BooleanVar(value=True)
-
-    cb_pdf = tk.Checkbutton(
-        content_frame,
-        text="خروجی PDF (.pdf)",
-        variable=pdf_var,
-        font=font_normal,
-        fg="#0f172a",
-        bg=bg_color,
-        activebackground=bg_color,
-        selectcolor=bg_color
-    )
-    cb_pdf.pack(anchor="w", padx=12)
-
-    cb_docx = tk.Checkbutton(
-        content_frame,
-        text="خروجی Word (.docx)",
-        variable=docx_var,
-        font=font_normal,
-        fg="#0f172a",
-        bg=bg_color,
-        activebackground=bg_color,
-        selectcolor=bg_color
-    )
-    cb_docx.pack(anchor="w", padx=12)
-    
-    # Action Buttons Frame
-    btn_frame = tk.Frame(root, bg=bg_color, padx=16, pady=12)
-    btn_frame.pack(fill="x", side="bottom")
-    
-    def on_choose_different_files():
-        root.withdraw()
-        files = filedialog.askopenfilenames(
-            title="انتخاب فایل‌های مارک‌دان جهت تبدیل",
-            filetypes=[("Markdown Files", "*.md;*.markdown"), ("All Files", "*.*")]
-        )
-        root.deiconify()
-        if files:
-            current_files.clear()
-            current_files.extend(files)
-            lbl_file_name.config(
-                text=format_display_name(current_files),
-                fg="#1e40af",
-                font=("Segoe UI", 9, "bold")
-            )
-            btn_convert.config(text="شروع تبدیل")
-
-    def on_convert():
-        if not pdf_var.get() and not docx_var.get():
-            messagebox.showwarning(
-                "عدم انتخاب فرمت خروجی",
-                "لطفاً حداقل یکی از گزینه‌های خروجی (PDF یا Word) را انتخاب نمایید."
-            )
-            return
-
-        if not current_files:
-            root.withdraw()
-            files = filedialog.askopenfilenames(
-                title="انتخاب فایل‌های مارک‌دان جهت تبدیل",
-                filetypes=[("Markdown Files", "*.md;*.markdown"), ("All Files", "*.*")]
-            )
-            if not files:
-                root.deiconify()
-                return
-            current_files.extend(files)
-            
-        selected_options['engine'] = engine_var.get()
-        selected_options['target'] = target_var.get()
-        selected_options['export_docx'] = docx_var.get()
-        selected_options['export_pdf'] = pdf_var.get()
-        selected_options['files'] = list(current_files)
-        root.destroy()
-        
-    def on_cancel():
-        root.destroy()
-        
-    btn_convert = tk.Button(
-        btn_frame,
-        text="شروع تبدیل" if current_files else "انتخاب فایل(ها) و شروع تبدیل...",
-        command=on_convert,
-        bg=accent_blue,
-        fg="#ffffff",
-        font=font_bold,
-        relief="flat",
-        padx=16,
-        pady=6,
-        cursor="hand2"
-    )
-    btn_convert.pack(side="right")
-
-    btn_change = tk.Button(
-        btn_frame,
-        text="انتخاب فایل دیگر...",
-        command=on_choose_different_files,
-        bg="#e2e8f0",
-        fg="#334155",
-        font=font_normal,
-        relief="flat",
-        padx=10,
-        pady=6,
-        cursor="hand2"
-    )
-    btn_change.pack(side="right", padx=(0, 8))
-    
-    btn_cancel = tk.Button(
-        btn_frame,
-        text="انصراف",
-        command=on_cancel,
-        bg="#f1f5f9",
-        fg="#64748b",
-        font=font_normal,
-        relief="flat",
-        padx=12,
-        pady=6,
-        cursor="hand2"
-    )
-    btn_cancel.pack(side="left")
-    
-    root.update_idletasks()
-    req_w = max(root.winfo_reqwidth(), 520)
-    req_h = root.winfo_reqheight()
-    sw = root.winfo_screenwidth()
-    sh = root.winfo_screenheight()
-    x = (sw - req_w) // 2
-    y = (sh - req_h) // 2
-    root.geometry(f"{req_w}x{req_h}+{x}+{y}")
-    
-    root.mainloop()
-    return (
-        selected_options['engine'],
-        selected_options['target'],
-        selected_options['files'],
-        selected_options['export_docx'],
-        selected_options['export_pdf']
-    )
 
 def main():
-    engine, target, target_files, is_gui_requested, export_docx, export_pdf = parse_cli_args(sys.argv)
+    engine, target, target_files, is_gui_requested, export_docx, export_pdf, is_edit_requested = parse_cli_args(sys.argv)
     
     if engine is None:
         print("\nmd_Converter — Markdown to Professional DOCX & Vector PDF Converter")
@@ -2461,23 +2168,14 @@ def main():
         print("    --no-docx            Do not generate Word (DOCX)")
         print("    --no-pdf             Do not generate PDF")
         print("    --gui                Open interactive GUI settings dialog")
+        print("    --edit, -e           Open Persian RTL Markdown Editor window")
         print("    -h, --help           Show this help message\n")
         return
 
-    is_gui = False
-    
-    # If --gui requested or no files passed as arguments, open interactive GUI settings dialog
-    if is_gui_requested or not target_files:
-        is_gui = True
-        gui_engine, gui_target, gui_files, gui_docx, gui_pdf = show_conversion_dialog(initial_files=target_files)
-        if not gui_files:
-            print("[md_Converter] Operation cancelled. Exiting.")
-            return
-        engine = gui_engine
-        target = gui_target
-        target_files = gui_files
-        export_docx = gui_docx
-        export_pdf = gui_pdf
+    if is_edit_requested or is_gui_requested or not target_files:
+        from editor_gui import open_editor
+        open_editor(target_files[0] if target_files else None)
+        return
 
     successful = []
     for fpath in target_files:
@@ -2498,26 +2196,7 @@ def main():
         print(f" - {os.path.basename(orig)} -> {', '.join(out_parts) if out_parts else 'None'}")
     print("="*50 + "\n")
     
-    if is_gui and successful:
-        try:
-            root = tk.Tk()
-            root.withdraw()
-            root.attributes('-topmost', True)
-            if len(successful) == 1:
-                _, d, p = successful[0]
-                lines = []
-                if d:
-                    lines.append(f"Word: {os.path.basename(d)}")
-                if p:
-                    lines.append(f"PDF:  {os.path.basename(p)}")
-                out_summary = "\n".join(lines) if lines else "بدون خروجی"
-                msg = f"تبدیل فایل با موفقیت انجام شد!\n\n{out_summary}\n\nفایل‌ها در پوشه اصلی ذخیره شدند."
-            else:
-                msg = f"تبدیل با موفقیت برای {len(successful)} فایل انجام شد!\n\nفایل‌ها در پوشه اصلی ذخیره شدند."
-            messagebox.showinfo("md_Converter — Success", msg)
-            root.destroy()
-        except Exception:
-            pass
+
 
 if __name__ == '__main__':
     main()

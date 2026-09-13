@@ -48,6 +48,8 @@ if %EXIT_CODE% NEQ 0 (
 set "HAS_GUI=0"
 for %%a in (%*) do (
     if /i "%%~a"=="--gui" set "HAS_GUI=1"
+    if /i "%%~a"=="--edit" set "HAS_GUI=1"
+    if /i "%%~a"=="-e" set "HAS_GUI=1"
 )
 
 if %HAS_GUI% EQU 0 (
