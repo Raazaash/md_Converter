@@ -10,6 +10,7 @@ Undo/Redo (Ctrl+Z, Ctrl+Y), Save (Ctrl+S), topmost on-top display, and maximized
 import os
 import sys
 import json
+import base64
 import subprocess
 import tkinter as tk
 from tkinter import filedialog
@@ -48,6 +49,8 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       --font-ui: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
       --font-persian: 'Vazirmatn', 'Sahel', 'Shabnam', 'Segoe UI', Tahoma, system-ui, sans-serif;
       --font-mono: 'Cascadia Code', 'Consolas', 'Courier New', monospace;
+      --editor-font-size: 14.5px;
+      --preview-font-size: 14px;
     }
 
     [data-theme="light"] {
@@ -147,8 +150,9 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     /* Header Search Box */
     .header-search {
       display: flex;
-      align-items: center;
-      flex: 0 1 290px;
+      flex-direction: column;
+      justify-content: center;
+      flex: 0 1 310px;
       min-width: 170px;
       position: relative;
       direction: ltr;
@@ -239,6 +243,69 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     #btn-search-clear {
       font-size: 11px;
       display: none;
+    }
+
+    #btn-toggle-replace {
+      font-size: 12px;
+    }
+
+    .replace-box-wrapper {
+      display: flex;
+      align-items: center;
+      width: 100%;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      padding: 2px 6px;
+      gap: 4px;
+      margin-top: 3px;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+
+    .replace-box-wrapper:focus-within {
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25);
+    }
+
+    #editor-replace-input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--text-main);
+      font-family: var(--font-ui);
+      font-size: 11.5px;
+      min-width: 40px;
+      user-select: text;
+    }
+
+    #editor-replace-input::placeholder {
+      color: var(--text-muted);
+      opacity: 0.7;
+    }
+
+    .replace-action-btn {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-color);
+      color: var(--text-main);
+      font-family: var(--font-ui);
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: 3px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s, border-color 0.15s;
+    }
+
+    .replace-action-btn:hover {
+      background: var(--accent-blue);
+      border-color: var(--accent-blue);
+      color: #ffffff;
+    }
+
+    .search-nav-btn.active {
+      background: var(--accent-blue);
+      color: #ffffff;
     }
 
     mark.search-highlight {
@@ -530,9 +597,6 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       flex-shrink: 0;
     }
     @media (max-width: 1180px) {
-      .toolbar .tool-label {
-        display: none;
-      }
       .toolbar .tool-btn {
         padding: 3px 6px;
       }
@@ -577,8 +641,8 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       resize: none;
       padding: 16px 20px;
       font-family: var(--font-persian);
-      font-size: 14.5px;
-      line-height: 25px;
+      font-size: var(--editor-font-size, 14.5px);
+      line-height: calc(var(--editor-font-size, 14.5px) * 1.72);
       direction: rtl;
       unicode-bidi: plaintext;
       user-select: text;
@@ -597,6 +661,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       direction: rtl;
       line-height: 1.85;
       font-family: var(--font-persian);
+      font-size: var(--preview-font-size, 14px);
       position: relative;
     }
 
@@ -608,19 +673,20 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       line-height: 1.4;
     }
     .preview-pane h1 {
-      font-size: 24px;
+      font-size: calc(var(--preview-font-size, 14px) * 1.71);
       border-bottom: 2px solid var(--accent-blue);
       padding-bottom: 8px;
     }
     .preview-pane h2 {
-      font-size: 20px;
+      font-size: calc(var(--preview-font-size, 14px) * 1.43);
       border-bottom: 1px solid var(--border-color);
       padding-bottom: 6px;
     }
-    .preview-pane h3 { font-size: 17px; }
+    .preview-pane h3 { font-size: calc(var(--preview-font-size, 14px) * 1.21); }
     .preview-pane p {
       margin-bottom: 14px;
-      font-size: 14px;
+      font-size: var(--preview-font-size, 14px);
+      unicode-bidi: plaintext;
     }
     .preview-pane hr {
       border: none;
@@ -630,10 +696,11 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     }
     .preview-pane ul, .preview-pane ol {
       margin: 12px 24px 16px 24px;
-      font-size: 14px;
+      font-size: var(--preview-font-size, 14px);
     }
     .preview-pane li {
       margin-bottom: 6px;
+      unicode-bidi: plaintext;
     }
 
     /* Code styling */
@@ -710,6 +777,27 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       background: var(--border-focus);
     }
 
+    /* Blockquote */
+    .preview-pane blockquote {
+      border-inline-start: 4px solid var(--accent-blue);
+      background: rgba(255, 255, 255, 0.03);
+      padding: 10px 16px;
+      margin: 16px 0;
+      color: var(--text-muted);
+      border-radius: 4px;
+      font-style: italic;
+      min-height: 22px;
+    }
+    [data-theme="light"] .preview-pane blockquote {
+      background: rgba(0, 0, 0, 0.03);
+      border-inline-start-color: var(--accent-blue);
+      color: #475569;
+    }
+    .preview-pane blockquote p {
+      margin-bottom: 0;
+      font-size: var(--preview-font-size, 14px);
+    }
+
     /* GitHub Callouts */
     .callout {
       border-inline-start: 4px solid #3b82f6;
@@ -752,6 +840,17 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       margin: 0 3px;
       background: var(--bg-surface);
       color: var(--text-main);
+      border: 1px solid var(--border-color);
+    }
+
+    /* Images in Preview */
+    .preview-pane img {
+      max-width: 100%;
+      height: auto;
+      display: block;
+      margin: 16px auto;
+      border-radius: 8px;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
       border: 1px solid var(--border-color);
     }
 
@@ -830,7 +929,14 @@ EDITOR_HTML = r"""<!DOCTYPE html>
         <span id="search-count" class="search-count"></span>
         <button type="button" id="btn-search-prev" class="search-nav-btn" title="Previous match (Shift+Enter / Shift+F3)" disabled>▲</button>
         <button type="button" id="btn-search-next" class="search-nav-btn" title="Next match (Enter / F3)" disabled>▼</button>
+        <button type="button" id="btn-toggle-replace" class="search-nav-btn" title="Toggle Replace (Ctrl+H)">⇄</button>
         <button type="button" id="btn-search-clear" class="search-nav-btn" title="Clear search (Esc)">✕</button>
+      </div>
+      <div class="replace-box-wrapper" id="replace-box-wrapper" style="display: none;">
+        <span class="search-icon" title="Replace in document (Ctrl+H)">🔄</span>
+        <input type="text" id="editor-replace-input" placeholder="Replace (Ctrl+H)" dir="auto" spellcheck="false" autocomplete="off" />
+        <button type="button" id="btn-replace-one" class="replace-action-btn" title="Replace current match">Replace</button>
+        <button type="button" id="btn-replace-all" class="replace-action-btn" title="Replace all occurrences">All</button>
       </div>
     </div>
 
@@ -917,31 +1023,38 @@ EDITOR_HTML = r"""<!DOCTYPE html>
 
   <!-- Formatting Toolbar -->
   <div class="toolbar">
-    <button class="tool-btn" data-action="undo" title="Undo (Ctrl+Z)">↶ <span class="tool-label">Undo</span></button>
-    <button class="tool-btn" data-action="redo" title="Redo (Ctrl+Y)">↷ <span class="tool-label">Redo</span></button>
+    <button class="tool-btn" data-action="undo" title="Undo (Ctrl+Z)">↶</button>
+    <button class="tool-btn" data-action="redo" title="Redo (Ctrl+Y)">↷</button>
     <div class="tool-sep"></div>
-    <button class="tool-btn" data-action="h1" title="Heading 1">#</button>
-    <button class="tool-btn" data-action="h2" title="Heading 2">##</button>
-    <button class="tool-btn" data-action="h3" title="Heading 3">###</button>
+    <button class="tool-btn" data-action="h1" title="Heading 1 (#)">#</button>
+    <button class="tool-btn" data-action="h2" title="Heading 2 (##)">##</button>
+    <button class="tool-btn" data-action="h3" title="Heading 3 (###)">###</button>
     <div class="tool-sep"></div>
     <button class="tool-btn" data-action="bold" title="Bold (Ctrl+B)"><b>B</b></button>
     <button class="tool-btn" data-action="italic" title="Italic (Ctrl+I)"><i>I</i></button>
-    <button class="tool-btn" data-action="strike" title="Strikethrough"><s>S</s></button>
+    <button class="tool-btn" data-action="strike" title="Strikethrough (~~)"><s>S</s></button>
     <div class="tool-sep"></div>
-    <button class="tool-btn" data-action="code-inline" title="Inline Code">&lt;/&gt;</button>
-    <button class="tool-btn" data-action="code-block" title="Code Block"><code>{ }</code> <span class="tool-label">Block</span></button>
-    <button class="tool-btn" data-action="quote" title="Blockquote">❝ <span class="tool-label">Quote</span></button>
+    <button class="tool-btn" data-action="link" title="Insert Link (Ctrl+K)">🔗</button>
+    <button class="tool-btn" data-action="image" title="Insert Image">🖼️</button>
+    <button class="tool-btn" data-action="code-inline" title="Inline Code (`code`)">&lt;/&gt;</button>
+    <button class="tool-btn" data-action="code-block" title="Code Block (```{ }```)"><code>{ }</code></button>
+    <button class="tool-btn" data-action="quote" title="Blockquote (> )">❝</button>
     <div class="tool-sep"></div>
-    <button class="tool-btn" data-action="callout-note" title="Note Callout">ℹ️ <span class="tool-label">Note</span></button>
-    <button class="tool-btn" data-action="callout-tip" title="Tip Callout">💡 <span class="tool-label">Tip</span></button>
-    <button class="tool-btn" data-action="callout-warning" title="Warning Callout">⚠️ <span class="tool-label">Warning</span></button>
-    <button class="tool-btn" data-action="callout-caution" title="Caution Callout">🛑 <span class="tool-label">Caution</span></button>
+    <button class="tool-btn" data-action="callout-note" title="Note Callout ([!NOTE])">ℹ️</button>
+    <button class="tool-btn" data-action="callout-tip" title="Tip Callout ([!TIP])">💡</button>
+    <button class="tool-btn" data-action="callout-warning" title="Warning Callout ([!WARNING])">⚠️</button>
+    <button class="tool-btn" data-action="callout-caution" title="Caution Callout ([!CAUTION])">🛑</button>
     <div class="tool-sep"></div>
-    <button class="tool-btn" data-action="bullet" title="Bullet List">• <span class="tool-label">List</span></button>
-    <button class="tool-btn" data-action="number" title="Numbered List">1. <span class="tool-label">List</span></button>
-    <button class="tool-btn" data-action="task" title="Task Item">☑ <span class="tool-label">Task</span></button>
-    <button class="tool-btn" data-action="table" title="Table">⊞ <span class="tool-label">Table</span></button>
-    <button class="tool-btn" data-action="hr" title="Horizontal Line">― <span class="tool-label">Line</span></button>
+    <button class="tool-btn" data-action="bullet" title="Bullet List (- )">•</button>
+    <button class="tool-btn" data-action="number" title="Numbered List (1. )">1.</button>
+    <button class="tool-btn" data-action="task" title="Task Item (- [ ] )">☑</button>
+    <button class="tool-btn" data-action="table" title="Table">⊞</button>
+    <button class="tool-btn" data-action="hr" title="Horizontal Line (---)">―</button>
+    <div class="tool-spacer" style="flex: 1;"></div>
+    <div class="tool-sep"></div>
+    <button class="tool-btn" id="btn-font-dec" title="Zoom Out (Ctrl+Minus)">A−</button>
+    <button class="tool-btn" id="btn-font-reset" title="Reset Zoom (Ctrl+0)" style="font-size: 11px; min-width: 44px; justify-content: center;"><span id="lbl-font-zoom">100%</span></button>
+    <button class="tool-btn" id="btn-font-inc" title="Zoom In (Ctrl+Plus)">A+</button>
   </div>
 
   <!-- Main Workspace -->
@@ -963,6 +1076,8 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     <div class="footer-help">
       <span><span class="kbd">Ctrl+S</span> Save</span>
       <span><span class="kbd">Ctrl+F</span> Find</span>
+      <span><span class="kbd">Ctrl+H</span> Replace</span>
+      <span><span class="kbd">Ctrl+K</span> Link</span>
       <span><span class="kbd">Ctrl+Z</span> Undo</span>
       <span><span class="kbd">Ctrl+Y</span> Redo</span>
       <span><span class="kbd">Ctrl+B</span> Bold</span>
@@ -988,6 +1103,11 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     const btnSearchPrev = document.getElementById('btn-search-prev');
     const btnSearchNext = document.getElementById('btn-search-next');
     const btnSearchClear = document.getElementById('btn-search-clear');
+    const replaceBoxWrapper = document.getElementById('replace-box-wrapper');
+    const editorReplaceInput = document.getElementById('editor-replace-input');
+    const btnToggleReplace = document.getElementById('btn-toggle-replace');
+    const btnReplaceOne = document.getElementById('btn-replace-one');
+    const btnReplaceAll = document.getElementById('btn-replace-all');
 
     let searchMatches = [];
     let currentMatchIndex = -1;
@@ -1002,6 +1122,8 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     // Setup marked custom renderer for block-aware data-line tracking
     if (window.marked && typeof window.marked.use === 'function') {
       window.marked.use({
+        breaks: true,
+        gfm: true,
         renderer: {
           heading(t) {
             const html = window.marked.Renderer.prototype.heading.call(this, t);
@@ -1030,6 +1152,10 @@ EDITOR_HTML = r"""<!DOCTYPE html>
           list(t) {
             const html = window.marked.Renderer.prototype.list.call(this, t);
             return t.line !== undefined ? html.replace(/^<(ul|ol)/, `<$1 data-line="${t.line}"`) : html;
+          },
+          image(t) {
+            const html = window.marked.Renderer.prototype.image.call(this, t);
+            return t.line !== undefined ? html.replace(/^<img/, `<img data-line="${t.line}"`) : html;
           }
         }
       });
@@ -1137,12 +1263,63 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       return html;
     }
 
+    function normalizeMarkdownMedia(md) {
+      if (!md) return "";
+      return md.replace(/(!?\[[^\]]*\])\(([^)\r\n]+)\)/g, (match, prefix, inner) => {
+        const trimmed = inner.trim();
+        if (trimmed.startsWith('<')) return match;
+        const titleMatch = trimmed.match(/\s+(["'][^"']*["'])$/);
+        const url = titleMatch ? trimmed.slice(0, titleMatch.index).trim() : trimmed;
+        const title = titleMatch ? ' ' + titleMatch[1] : '';
+        if (url.includes(' ') && !url.startsWith('<')) {
+          return `${prefix}(<${url}>${title})`;
+        }
+        return match;
+      });
+    }
+
+    const imageCache = new Map();
+    async function resolvePreviewImages() {
+      const api = window.pywebview && window.pywebview.api;
+      if (!api || typeof api.get_image_data_uri !== 'function') return;
+      const imgs = preview.querySelectorAll('img');
+      if (!imgs.length) return;
+
+      for (const img of imgs) {
+        const rawSrc = img.getAttribute('src');
+        if (!rawSrc || rawSrc.startsWith('data:') || rawSrc.startsWith('http://') || rawSrc.startsWith('https://')) {
+          continue;
+        }
+        let cleanSrc = rawSrc;
+        try {
+          cleanSrc = decodeURIComponent(rawSrc);
+        } catch (e) {}
+
+        if (imageCache.has(cleanSrc)) {
+          img.src = imageCache.get(cleanSrc);
+        } else {
+          try {
+            const res = await api.get_image_data_uri(cleanSrc);
+            if (res && res.success && res.data_uri) {
+              imageCache.set(cleanSrc, res.data_uri);
+              if (img.isConnected) {
+                img.src = res.data_uri;
+              }
+            }
+          } catch (err) {
+            console.warn("Failed to load local image:", cleanSrc, err);
+          }
+        }
+      }
+    }
+
     function updatePreview() {
       const text = textarea.value;
+      const normalizedText = normalizeMarkdownMedia(text);
       if (window.marked) {
         try {
           if (typeof window.marked.lexer === 'function' && typeof window.marked.parser === 'function') {
-            const tokens = window.marked.lexer(text);
+            const tokens = window.marked.lexer(normalizedText);
             let line = 0;
             for (let i = 0; i < tokens.length; i++) {
               tokens[i].line = line;
@@ -1151,7 +1328,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
             const rawHtml = window.marked.parser(tokens);
             preview.innerHTML = enhanceMarkdownHTML(rawHtml);
           } else if (typeof window.marked.parse === 'function') {
-            const rawHtml = window.marked.parse(text);
+            const rawHtml = window.marked.parse(normalizedText);
             preview.innerHTML = enhanceMarkdownHTML(rawHtml);
           }
         } catch(e) {
@@ -1160,6 +1337,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       } else {
         preview.innerText = text;
       }
+      resolvePreviewImages();
       if (searchInput && searchInput.value) {
         highlightPreview(searchInput.value, currentMatchIndex);
       }
@@ -1305,6 +1483,80 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       pushHistory();
     }
 
+    function insertLink() {
+      const start = textarea.selectionStart;
+      const end = textarea.selectionEnd;
+      const val = textarea.value;
+      const selected = val.substring(start, end).trim();
+
+      if (/^https?:\/\//i.test(selected)) {
+        const linkText = 'Link';
+        const replacement = `[${linkText}](${selected})`;
+        textarea.value = val.substring(0, start) + replacement + val.substring(end);
+        textarea.setSelectionRange(start + 1, start + 1 + linkText.length);
+      } else {
+        const linkText = selected || 'Link';
+        const linkUrl = 'https://';
+        const replacement = `[${linkText}](${linkUrl})`;
+        textarea.value = val.substring(0, start) + replacement + val.substring(end);
+        const urlStart = start + linkText.length + 3;
+        const urlEnd = urlStart + linkUrl.length;
+        textarea.setSelectionRange(urlStart, urlEnd);
+      }
+      textarea.focus();
+      setSavedStatus(false);
+      updatePreview();
+      pushHistory();
+    }
+
+    async function insertImage() {
+      const start = textarea.selectionStart;
+      const end = textarea.selectionEnd;
+      const val = textarea.value;
+      const selected = val.substring(start, end).trim();
+
+      const api = window.pywebview && window.pywebview.api;
+      if (api && typeof api.pick_image_file === 'function') {
+        try {
+          const res = await api.pick_image_file();
+          if (res && res.success && res.path) {
+            const alt = selected || res.name || 'Image';
+            const cleanPath = (res.path.includes(' ') && !res.path.startsWith('<')) ? `<${res.path}>` : res.path;
+            const prefixNewline = (start > 0 && val[start - 1] !== '\n') ? '\n\n' : '';
+            const suffixNewline = (end < val.length && val[end] !== '\n') ? '\n\n' : '';
+            const imgMd = `${prefixNewline}![${alt}](${cleanPath})${suffixNewline}`;
+            textarea.value = val.substring(0, start) + imgMd + val.substring(end);
+            const cursor = start + imgMd.length;
+            textarea.setSelectionRange(cursor, cursor);
+            textarea.focus();
+            setSavedStatus(false);
+            updatePreview();
+            pushHistory();
+            return;
+          }
+          if (res && res.cancelled) {
+            textarea.focus();
+            return;
+          }
+        } catch (err) {
+          console.warn("Image file picker failed, fallback to placeholder:", err);
+        }
+      }
+
+      const alt = selected || 'Image Alt';
+      const prefixNewline = (start > 0 && val[start - 1] !== '\n') ? '\n\n' : '';
+      const suffixNewline = (end < val.length && val[end] !== '\n') ? '\n\n' : '';
+      const imgMd = `${prefixNewline}![${alt}](image.png)${suffixNewline}`;
+      textarea.value = val.substring(0, start) + imgMd + val.substring(end);
+      const pathStart = start + prefixNewline.length + alt.length + 4;
+      const pathEnd = pathStart + 9;
+      textarea.setSelectionRange(pathStart, pathEnd);
+      textarea.focus();
+      setSavedStatus(false);
+      updatePreview();
+      pushHistory();
+    }
+
     // Toolbar button clicks
     document.querySelectorAll('.tool-btn').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -1318,6 +1570,8 @@ EDITOR_HTML = r"""<!DOCTYPE html>
           case 'bold': insertFormatting('**', '**', ''); break;
           case 'italic': insertFormatting('*', '*', ''); break;
           case 'strike': insertFormatting('~~', '~~', ''); break;
+          case 'link': insertLink(); break;
+          case 'image': insertImage(); break;
           case 'code-inline': insertFormatting('`', '`', ''); break;
           case 'code-block': insertFormatting('\n```\n', '\n```\n', ''); break;
           case 'quote': insertFormatting('> ', '', ''); break;
@@ -1339,12 +1593,27 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     // Keyboard shortcuts
     window.addEventListener('keydown', (e) => {
       const isCtrlOrCmd = (e.ctrlKey || e.metaKey);
-      const key = e.key.toLowerCase();
+      const key = (e.key || '').toLowerCase();
+      const code = e.code || '';
 
       // Ctrl + F -> Focus search box
-      if (isCtrlOrCmd && key === 'f') {
+      if (isCtrlOrCmd && (code === 'KeyF' || key === 'f' || key === 'ب')) {
         e.preventDefault();
         openSearchBox();
+        return;
+      }
+
+      // Ctrl + H -> Find & Replace
+      if (isCtrlOrCmd && (code === 'KeyH' || key === 'h' || key === 'ا')) {
+        e.preventDefault();
+        openReplaceBox();
+        return;
+      }
+
+      // Ctrl + K -> Insert Link
+      if (isCtrlOrCmd && (code === 'KeyK' || key === 'k' || key === 'ن')) {
+        e.preventDefault();
+        insertLink();
         return;
       }
 
@@ -1356,14 +1625,14 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       }
 
       // Ctrl + S -> Save
-      if (isCtrlOrCmd && key === 's') {
+      if (isCtrlOrCmd && (code === 'KeyS' || key === 's' || key === 'س')) {
         e.preventDefault();
         saveDocument();
         return;
       }
 
       // Ctrl + Z / Ctrl + Shift + Z -> Undo / Redo
-      if (isCtrlOrCmd && key === 'z') {
+      if (isCtrlOrCmd && (code === 'KeyZ' || key === 'z' || key === 'ظ')) {
         e.preventDefault();
         if (e.shiftKey) {
           redo();
@@ -1374,33 +1643,55 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       }
 
       // Ctrl + Y -> Redo
-      if (isCtrlOrCmd && key === 'y') {
+      if (isCtrlOrCmd && (code === 'KeyY' || key === 'y' || key === 'غ')) {
         e.preventDefault();
         redo();
         return;
       }
 
       // Alt + D -> Toggle Direction & Layout
-      if (e.altKey && key === 'd') {
+      if (e.altKey && (code === 'KeyD' || key === 'd' || key === 'ی')) {
         e.preventDefault();
         toggleDirection();
+        return;
+      }
+
+      // Ctrl + Plus / Equal -> Zoom In
+      if (isCtrlOrCmd && (code === 'Equal' || code === 'NumpadAdd' || key === '=' || key === '+')) {
+        e.preventDefault();
+        zoomIn();
+        return;
+      }
+
+      // Ctrl + Minus -> Zoom Out
+      if (isCtrlOrCmd && (code === 'Minus' || code === 'NumpadSubtract' || key === '-')) {
+        e.preventDefault();
+        zoomOut();
+        return;
+      }
+
+      // Ctrl + 0 -> Reset Zoom
+      if (isCtrlOrCmd && (code === 'Digit0' || code === 'Numpad0' || key === '0')) {
+        e.preventDefault();
+        resetZoom();
         return;
       }
     });
 
     textarea.addEventListener('keydown', (e) => {
       const isCtrlOrCmd = (e.ctrlKey || e.metaKey);
-      const key = e.key.toLowerCase();
+      const key = (e.key || '').toLowerCase();
+      const code = e.code || '';
 
       // Ctrl + B -> Bold
-      if (isCtrlOrCmd && key === 'b') {
+      if (isCtrlOrCmd && (code === 'KeyB' || key === 'b' || key === 'ذ')) {
         e.preventDefault();
         insertFormatting('**', '**', '');
         return;
       }
 
       // Ctrl + I -> Italic
-      if (isCtrlOrCmd && key === 'i') {
+      if (isCtrlOrCmd && (code === 'KeyI' || key === 'i' || key === 'ه')) {
         e.preventDefault();
         insertFormatting('*', '*', '');
         return;
@@ -1458,6 +1749,65 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     btnModeSplit.addEventListener('click', () => setViewMode('split'));
     btnModeEditor.addEventListener('click', () => setViewMode('editor'));
     btnModePreview.addEventListener('click', () => setViewMode('preview'));
+
+    // --- Font Size & Zoom Controls ---
+    let currentZoom = 1.0;
+    const ZOOM_MIN = 0.6;
+    const ZOOM_MAX = 2.5;
+    const ZOOM_STEP = 0.08;
+
+    function setZoom(val) {
+      currentZoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(val * 100) / 100));
+      const edSize = (14.5 * currentZoom).toFixed(1);
+      const prSize = (14 * currentZoom).toFixed(1);
+      document.documentElement.style.setProperty('--editor-font-size', edSize + 'px');
+      document.documentElement.style.setProperty('--preview-font-size', prSize + 'px');
+      const lbl = document.getElementById('lbl-font-zoom');
+      if (lbl) lbl.textContent = Math.round(currentZoom * 100) + '%';
+      try {
+        localStorage.setItem('md_converter_font_zoom', currentZoom.toFixed(2));
+      } catch (e) {}
+    }
+
+    function zoomIn() {
+      setZoom(currentZoom + ZOOM_STEP);
+    }
+
+    function zoomOut() {
+      setZoom(currentZoom - ZOOM_STEP);
+    }
+
+    function resetZoom() {
+      setZoom(1.0);
+    }
+
+    const btnFontDec = document.getElementById('btn-font-dec');
+    const btnFontInc = document.getElementById('btn-font-inc');
+    const btnFontReset = document.getElementById('btn-font-reset');
+
+    if (btnFontDec) btnFontDec.addEventListener('click', zoomOut);
+    if (btnFontInc) btnFontInc.addEventListener('click', zoomIn);
+    if (btnFontReset) btnFontReset.addEventListener('click', resetZoom);
+
+    // Ctrl + Mouse Wheel Zoom
+    window.addEventListener('wheel', (e) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        if (e.deltaY < 0) {
+          zoomIn();
+        } else if (e.deltaY > 0) {
+          zoomOut();
+        }
+      }
+    }, { passive: false });
+
+    // Restore saved zoom level
+    try {
+      const savedZoom = parseFloat(localStorage.getItem('md_converter_font_zoom'));
+      if (!isNaN(savedZoom) && savedZoom >= ZOOM_MIN && savedZoom <= ZOOM_MAX) {
+        setZoom(savedZoom);
+      }
+    } catch (e) {}
 
     // --- Smart Block-Aware Two-Way Synchronized Scrolling ---
     let scrollSource = null;
@@ -1972,6 +2322,135 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       });
     }
 
+    // --- Find & Replace ---
+    function toggleReplace(forceShow) {
+      if (!replaceBoxWrapper) return false;
+      const isVisible = replaceBoxWrapper.style.display !== 'none';
+      const show = (forceShow !== undefined) ? forceShow : !isVisible;
+      if (show) {
+        if (workspace.classList.contains('mode-preview-only')) {
+          setViewMode('split');
+        }
+        replaceBoxWrapper.style.display = 'flex';
+      } else {
+        replaceBoxWrapper.style.display = 'none';
+      }
+      if (btnToggleReplace) {
+        btnToggleReplace.classList.toggle('active', show);
+      }
+      return show;
+    }
+
+    function openReplaceBox() {
+      toggleReplace(true);
+      const selStart = textarea.selectionStart;
+      const selEnd = textarea.selectionEnd;
+      if (selEnd > selStart) {
+        const selected = textarea.value.substring(selStart, selEnd).trim();
+        if (selected && !selected.includes('\n') && selected.length <= 100) {
+          searchInput.value = selected;
+          performSearch(false);
+          if (editorReplaceInput) {
+            editorReplaceInput.focus();
+            editorReplaceInput.select();
+          }
+          return;
+        }
+      }
+      if (!searchInput.value) {
+        searchInput.focus();
+        searchInput.select();
+      } else if (editorReplaceInput) {
+        editorReplaceInput.focus();
+        editorReplaceInput.select();
+      }
+    }
+
+    function replaceOne() {
+      const query = searchInput.value;
+      if (!query) return;
+
+      if (!searchMatches.length) {
+        performSearch(true);
+        if (!searchMatches.length) return;
+      }
+
+      if (currentMatchIndex < 0 || currentMatchIndex >= searchMatches.length) {
+        goToMatch(0);
+      }
+
+      const match = searchMatches[currentMatchIndex];
+      if (!match) return;
+
+      const replaceVal = editorReplaceInput ? editorReplaceInput.value : '';
+      const val = textarea.value;
+
+      textarea.value = val.substring(0, match.start) + replaceVal + val.substring(match.end);
+      setSavedStatus(false);
+      updatePreview();
+      pushHistory();
+
+      performSearch(false);
+      if (searchMatches.length > 0) {
+        const nextPos = match.start + replaceVal.length;
+        const nextMatchIdx = searchMatches.findIndex(m => m.start >= nextPos);
+        goToMatch(nextMatchIdx !== -1 ? nextMatchIdx : 0);
+      }
+    }
+
+    function replaceAll() {
+      const query = searchInput.value;
+      if (!query) return;
+
+      const text = textarea.value;
+      const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'gi');
+      const matchCount = (text.match(regex) || []).length;
+      if (matchCount === 0) {
+        showToast("No matches found", false);
+        return;
+      }
+
+      const replaceVal = editorReplaceInput ? editorReplaceInput.value : '';
+      textarea.value = text.replace(regex, () => replaceVal);
+      setSavedStatus(false);
+      updatePreview();
+      pushHistory();
+      performSearch(false);
+      showToast(`Replaced ${matchCount.toLocaleString('en-US')} occurrence${matchCount > 1 ? 's' : ''}`, true);
+    }
+
+    if (btnToggleReplace) {
+      btnToggleReplace.addEventListener('click', () => {
+        const isVisible = replaceBoxWrapper && replaceBoxWrapper.style.display !== 'none';
+        if (isVisible) {
+          toggleReplace(false);
+          searchInput.focus();
+        } else {
+          openReplaceBox();
+        }
+      });
+    }
+
+    if (btnReplaceOne) btnReplaceOne.addEventListener('click', replaceOne);
+    if (btnReplaceAll) btnReplaceAll.addEventListener('click', replaceAll);
+
+    if (editorReplaceInput) {
+      editorReplaceInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          textarea.focus();
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          if (e.ctrlKey || e.altKey) {
+            replaceAll();
+          } else {
+            replaceOne();
+          }
+        }
+      });
+    }
+
     // Instant Synchronous Load from Injected Data
     function loadInitialContent() {
       try {
@@ -2023,8 +2502,78 @@ class MarkdownEditorAPI:
     def reveal_in_folder(self):
         try:
             if os.path.exists(self.file_path):
-                subprocess.Popen(f'explorer /select,"{self.file_path}"')
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform.startswith('win') else 0
+                subprocess.Popen(f'explorer /select,"{self.file_path}"', creationflags=creationflags)
                 return {"success": True}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def pick_image_file(self):
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes('-topmost', True)
+            initial_dir = os.path.dirname(self.file_path) if self.file_path else os.getcwd()
+            chosen = filedialog.askopenfilename(
+                title="Select Image File",
+                initialdir=initial_dir,
+                filetypes=[
+                    ("Image Files", "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.svg;*.bmp"),
+                    ("All Files", "*.*")
+                ]
+            )
+            root.destroy()
+            if not chosen:
+                return {"success": False, "cancelled": True}
+            
+            try:
+                doc_dir = os.path.dirname(self.file_path)
+                rel = os.path.relpath(chosen, doc_dir).replace('\\', '/')
+                path_to_use = rel if not rel.startswith('..') else chosen.replace('\\', '/')
+            except Exception:
+                path_to_use = chosen.replace('\\', '/')
+
+            name = os.path.splitext(os.path.basename(chosen))[0]
+            return {
+                "success": True,
+                "path": path_to_use,
+                "name": name
+            }
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def get_image_data_uri(self, path):
+        try:
+            clean_path = path.strip().strip('<>').strip('"\'')
+            if clean_path.lower().startswith('file:///'):
+                clean_path = clean_path[8:]
+            elif clean_path.lower().startswith('file://'):
+                clean_path = clean_path[7:]
+
+            clean_path = os.path.normpath(clean_path)
+            if not os.path.isabs(clean_path):
+                doc_dir = os.path.dirname(self.file_path) if self.file_path else os.getcwd()
+                clean_path = os.path.normpath(os.path.join(doc_dir, clean_path))
+
+            if os.path.isfile(clean_path):
+                if os.path.getsize(clean_path) > 30 * 1024 * 1024:
+                    return {"success": False, "error": "Image file too large for inline preview (>30MB)"}
+                ext = os.path.splitext(clean_path)[1].lower().lstrip('.')
+                mime_map = {
+                    'png': 'image/png',
+                    'jpg': 'image/jpeg',
+                    'jpeg': 'image/jpeg',
+                    'webp': 'image/webp',
+                    'gif': 'image/gif',
+                    'svg': 'image/svg+xml',
+                    'bmp': 'image/bmp',
+                    'ico': 'image/x-icon'
+                }
+                mime = mime_map.get(ext, 'image/jpeg')
+                with open(clean_path, 'rb') as f:
+                    b64 = base64.b64encode(f.read()).decode('ascii')
+                return {"success": True, "data_uri": f"data:{mime};base64,{b64}"}
+            return {"success": False, "error": f"File not found: {clean_path}"}
         except Exception as e:
             return {"success": False, "error": str(e)}
 
@@ -2084,7 +2633,14 @@ def open_editor(file_path=None):
             return
 
     if webview is None:
-        print("[Error] 'pywebview' is not installed. Please install via: pip install pywebview")
+        try:
+            from tkinter import messagebox
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("md_Converter", "'pywebview' is not installed. Please run: pip install pywebview")
+            root.destroy()
+        except Exception:
+            pass
         return
 
     abs_path = os.path.abspath(file_path)
@@ -2161,4 +2717,26 @@ def open_editor(file_path=None):
 
 
 if __name__ == '__main__':
-    open_editor(sys.argv[1] if len(sys.argv) > 1 else None)
+    try:
+        target = None
+        if len(sys.argv) > 1:
+            raw_target = " ".join(sys.argv[1:]).strip().strip('"\'')
+            if raw_target.endswith('\\') and not os.path.exists(raw_target):
+                raw_target = raw_target.rstrip('\\').strip('"\'')
+            if os.path.isfile(raw_target):
+                target = raw_target
+            elif os.path.isfile(sys.argv[1].strip('"\'')):
+                target = sys.argv[1].strip('"\'')
+            else:
+                target = raw_target
+        open_editor(target)
+    except Exception as exc:
+        try:
+            import traceback
+            from tkinter import messagebox
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("md_Converter Error", f"Startup error:\n{traceback.format_exc()}")
+            root.destroy()
+        except Exception:
+            pass

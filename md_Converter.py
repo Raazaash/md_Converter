@@ -1082,7 +1082,10 @@ def render_mermaid_to_png(diagram_code, output_png_path):
             f"--screenshot={raw_screenshot}",
             temp_html
         ]
-        res = subprocess.run(cmd, capture_output=True, timeout=20)
+        sub_kwargs = {"capture_output": True, "timeout": 20}
+        if sys.platform.startswith('win'):
+            sub_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        res = subprocess.run(cmd, **sub_kwargs)
         if res.returncode == 0 and os.path.isfile(raw_screenshot):
             im = PILImage.open(raw_screenshot)
             bg = PILImage.new(im.mode, im.size, (255, 255, 255))
@@ -1980,7 +1983,10 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
             f"--print-to-pdf={abs_pdf}",
             temp_html
         ]
-        res = subprocess.run(cmd, capture_output=True, timeout=30)
+        sub_kwargs = {"capture_output": True, "timeout": 30}
+        if sys.platform.startswith('win'):
+            sub_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        res = subprocess.run(cmd, **sub_kwargs)
         return res.returncode == 0 and os.path.exists(abs_pdf)
     except Exception as e:
         print(f"    [!] Headless browser PDF rendering error: {e}")

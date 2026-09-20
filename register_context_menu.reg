@@ -11,7 +11,7 @@ Windows Registry Editor Version 5.00
 "Icon"="D:\\Apps\\_Other_Tools\\md_Converter\\app_icon.ico"
 
 [HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter\command]
-@="\"C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\python.exe\" \"D:\\Apps\\_Other_Tools\\md_Converter\\md_Converter.py\" --gui \"%1\""
+@="\"C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\pythonw.exe\" \"D:\\Apps\\_Other_Tools\\md_Converter\\editor_gui.py\" \"%1\""
 
 
 ; --- .markdown Extension ---
@@ -21,4 +21,4 @@ Windows Registry Editor Version 5.00
 "Icon"="D:\\Apps\\_Other_Tools\\md_Converter\\app_icon.ico"
 
 [HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter\command]
-@="\"C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\python.exe\" \"D:\\Apps\\_Other_Tools\\md_Converter\\md_Converter.py\" --gui \"%1\""
+@="\"C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\pythonw.exe\" \"D:\\Apps\\_Other_Tools\\md_Converter\\editor_gui.py\" \"%1\""
