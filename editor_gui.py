@@ -357,6 +357,15 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       background: var(--bg-surface);
       border-color: var(--border-focus);
     }
+    .btn-pulse {
+      animation: pulseHighlight 1.2s ease-in-out infinite;
+      border-color: var(--badge-amber) !important;
+      color: var(--badge-amber) !important;
+    }
+    @keyframes pulseHighlight {
+      0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.4); }
+      50% { transform: scale(1.04); box-shadow: 0 0 0 4px rgba(245, 158, 11, 0); }
+    }
     .btn-primary {
       background: var(--accent-blue);
       border-color: var(--accent-blue);
@@ -957,6 +966,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
         <span>RTL</span>
       </button>
       <button class="btn" id="btn-theme-toggle" title="Toggle Theme">🌓</button>
+      <button class="btn" id="btn-reload" title="Reload from disk (Ctrl+R / F5)">🔄 Reload</button>
       <button class="btn" id="btn-open-folder" title="Reveal in File Explorer">📂 Folder</button>
       <div class="convert-widget" id="convert-widget">
         <div class="convert-btn-group">
@@ -1075,6 +1085,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="footer-help">
       <span><span class="kbd">Ctrl+S</span> Save</span>
+      <span><span class="kbd">Ctrl+R</span> Reload</span>
       <span><span class="kbd">Ctrl+F</span> Find</span>
       <span><span class="kbd">Ctrl+H</span> Replace</span>
       <span><span class="kbd">Ctrl+K</span> Link</span>
@@ -1108,6 +1119,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     const btnToggleReplace = document.getElementById('btn-toggle-replace');
     const btnReplaceOne = document.getElementById('btn-replace-one');
     const btnReplaceAll = document.getElementById('btn-replace-all');
+    const btnReload = document.getElementById('btn-reload');
 
     let searchMatches = [];
     let currentMatchIndex = -1;
@@ -1631,6 +1643,13 @@ EDITOR_HTML = r"""<!DOCTYPE html>
         return;
       }
 
+      // Ctrl + R or F5 -> Reload from disk
+      if ((isCtrlOrCmd && (code === 'KeyR' || key === 'r' || key === 'ق')) || e.key === 'F5') {
+        e.preventDefault();
+        reloadFromDisk(false);
+        return;
+      }
+
       // Ctrl + Z / Ctrl + Shift + Z -> Undo / Redo
       if (isCtrlOrCmd && (code === 'KeyZ' || key === 'z' || key === 'ظ')) {
         e.preventDefault();
@@ -1990,6 +2009,87 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       }
     }
     document.getElementById('btn-save').addEventListener('click', saveDocument);
+
+    // Reload File from Disk & Auto-Sync
+    let isReloading = false;
+    let isCheckingDisk = false;
+
+    async function reloadFromDisk(force = false) {
+      if (isReloading) return;
+      const api = window.pywebview && window.pywebview.api;
+      if (!api || typeof api.reload_file !== 'function') {
+        showToast("Backend connection is initializing...", false);
+        return;
+      }
+
+      if (isDirty && !force) {
+        const confirmDiscard = window.confirm(
+          "You have unsaved edits in this window.\n\n" +
+          "Discard your unsaved changes and reload the latest version from disk?"
+        );
+        if (!confirmDiscard) return;
+      }
+
+      try {
+        isReloading = true;
+        const res = await api.reload_file();
+        if (res && res.success && res.content !== undefined) {
+          const scrollPos = textarea.scrollTop;
+          textarea.value = res.content;
+          setSavedStatus(true);
+          updatePreview();
+          pushHistory();
+          textarea.scrollTop = scrollPos;
+          showToast("📄 Reloaded from disk", true);
+        } else if (res && res.error) {
+          showToast(res.error, false);
+        }
+      } catch (err) {
+        showToast("Error reloading file: " + err, false);
+      } finally {
+        isReloading = false;
+      }
+    }
+
+    async function checkDiskModification() {
+      if (isCheckingDisk || isReloading) return;
+      const api = window.pywebview && window.pywebview.api;
+      if (!api || typeof api.check_file_modified !== 'function') return;
+
+      try {
+        isCheckingDisk = true;
+        const res = await api.check_file_modified();
+        if (res && res.success && res.is_modified) {
+          if (!isDirty) {
+            await reloadFromDisk(true);
+          } else {
+            showToast("⚠️ File was modified on disk (Click 'Reload' to update)", false);
+            if (btnReload) {
+              btnReload.classList.add('btn-pulse');
+              setTimeout(() => btnReload.classList.remove('btn-pulse'), 3500);
+            }
+          }
+        }
+      } catch (err) {
+        // Silently ignore background polling exceptions
+      } finally {
+        isCheckingDisk = false;
+      }
+    }
+
+    if (btnReload) {
+      btnReload.addEventListener('click', () => reloadFromDisk(false));
+    }
+
+    window.addEventListener('focus', () => {
+      checkDiskModification();
+    });
+
+    setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        checkDiskModification();
+      }
+    }, 2500);
 
     // Safe local storage helpers (WebView2 opaque origin may restrict localStorage)
     function storageGet(key, fallback) {
@@ -2490,14 +2590,45 @@ class MarkdownEditorAPI:
     """
     def __init__(self, file_path):
         self.file_path = os.path.abspath(file_path)
+        self.last_mtime = os.path.getmtime(self.file_path) if os.path.exists(self.file_path) else 0
 
     def save_file(self, content):
         try:
             with open(self.file_path, "w", encoding="utf-8") as f:
                 f.write(content)
+            self.last_mtime = os.path.getmtime(self.file_path) if os.path.exists(self.file_path) else 0
             return {"success": True, "message": "File saved successfully."}
         except Exception as e:
             return {"success": False, "error": f"Error saving file: {str(e)}"}
+
+    def check_file_modified(self):
+        try:
+            if not os.path.exists(self.file_path):
+                return {"success": False, "exists": False}
+            current_mtime = os.path.getmtime(self.file_path)
+            is_modified = (current_mtime > self.last_mtime + 0.05)
+            return {
+                "success": True,
+                "is_modified": is_modified,
+                "mtime": current_mtime
+            }
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def reload_file(self):
+        try:
+            if not os.path.exists(self.file_path):
+                return {"success": False, "error": "File does not exist on disk."}
+            with open(self.file_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            self.last_mtime = os.path.getmtime(self.file_path) if os.path.exists(self.file_path) else 0
+            return {
+                "success": True,
+                "content": content,
+                "mtime": self.last_mtime
+            }
+        except Exception as e:
+            return {"success": False, "error": str(e)}
 
     def reveal_in_folder(self):
         try:
