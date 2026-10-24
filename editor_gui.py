@@ -12,8 +12,15 @@ import sys
 import json
 import base64
 import subprocess
+import tempfile
+import time
+import io
+import ctypes
+from ctypes import wintypes
+import re
 import tkinter as tk
 from tkinter import filedialog
+from PIL import Image as PILImage
 
 try:
     import webview
@@ -28,7 +35,10 @@ EDITOR_HTML = r"""<!DOCTYPE html>
   <title>Markdown Editor</title>
   <link rel="icon" type="image/x-icon" href="app_icon.ico">
   <!-- INITIAL_DATA_PLACEHOLDER -->
+  <!-- KATEX_CSS_PLACEHOLDER -->
+  <!-- KATEX_JS_PLACEHOLDER -->
   <script src="marked.min.js"></script>
+  <script src="mermaid.min.js"></script>
   <style>
     :root {
       --bg-primary: #0f172a;
@@ -112,39 +122,64 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       gap: 6px;
       letter-spacing: 0.3px;
     }
-
-    .file-badge {
-      background: var(--bg-surface);
-      color: var(--text-main);
-      font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 6px;
-      max-width: 320px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-family: var(--font-mono);
-      direction: ltr;
+    /* Unified Dynamic Save Button */
+    .btn-save {
+      transition: all 0.2s ease;
+      min-width: 84px;
+      justify-content: center;
+      user-select: none;
     }
-
-    .save-status {
-      font-size: 11px;
-      padding: 2px 8px;
-      border-radius: 9999px;
+    .btn-save.is-unsaved {
+      background: #ea580c;
+      border-color: #c2410c;
+      color: #ffffff;
       font-weight: 600;
-      display: flex;
-      align-items: center;
-      gap: 4px;
+      box-shadow: none;
     }
-    .status-saved {
-      background: rgba(16, 185, 129, 0.15);
+    .btn-save.is-unsaved:hover {
+      background: #c2410c;
+      border-color: #9a3412;
+    }
+    .btn-save.is-saved {
+      background: var(--bg-surface);
+      border-color: var(--border-color);
+      color: var(--text-muted);
+      font-weight: 500;
+      box-shadow: none;
+    }
+    .btn-save.is-saved:hover {
+      border-color: var(--border-focus);
+      color: var(--text-main);
+    }
+    .save-dot {
+      color: #ffedd5;
+      font-size: 10px;
+      line-height: 1;
+      display: inline-block;
+      margin-inline-end: 4px;
+    }
+    .save-check {
       color: var(--badge-green);
-      border: 1px solid rgba(16, 185, 129, 0.3);
+      font-weight: 700;
+      font-size: 11px;
+      line-height: 1;
+      display: inline-block;
+      margin-inline-end: 4px;
     }
-    .status-unsaved {
-      background: rgba(245, 158, 11, 0.15);
-      color: var(--badge-amber);
-      border: 1px solid rgba(245, 158, 11, 0.3);
+    .btn-save.just-saved {
+      animation: saveGlow 1.2s ease-out;
+    }
+    @keyframes saveGlow {
+      0% {
+        border-color: var(--badge-green);
+        box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.45);
+        color: var(--badge-green);
+      }
+      100% {
+        border-color: var(--border-color);
+        box-shadow: none;
+        color: var(--text-muted);
+      }
     }
 
     /* Header Search Box */
@@ -162,10 +197,12 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       display: flex;
       align-items: center;
       width: 100%;
+      height: 28px;
+      box-sizing: border-box;
       background: var(--bg-surface);
       border: 1px solid var(--border-color);
       border-radius: 6px;
-      padding: 3px 6px;
+      padding: 0 6px;
       gap: 4px;
       transition: border-color 0.15s, box-shadow 0.15s;
     }
@@ -325,7 +362,9 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     .btn {
       font-family: var(--font-ui);
       font-size: 12px;
-      padding: 5px 10px;
+      height: 28px;
+      box-sizing: border-box;
+      padding: 0 10px;
       border-radius: 6px;
       border: 1px solid var(--border-color);
       background: var(--bg-secondary);
@@ -333,9 +372,17 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       cursor: pointer;
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 5px;
+      line-height: 1;
       transition: all 0.15s ease;
       font-weight: 500;
+      white-space: nowrap;
+    }
+    #btn-theme-toggle,
+    #btn-open-folder {
+      min-width: 28px;
+      padding: 0 6px;
     }
     .btn-rtl-toggle {
       transition: all 0.15s ease;
@@ -346,7 +393,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       border-color: var(--accent-blue);
       color: #ffffff;
       font-weight: 600;
-      box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.4);
+      box-shadow: none;
     }
     .btn-rtl-toggle .rtl-icon {
       display: inline-block;
@@ -385,26 +432,10 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     .btn-teal:hover {
       filter: brightness(1.1);
     }
-    /* Convert Split Button & Popover */
+    /* Convert Button & Popover */
     .convert-widget {
       position: relative;
       display: inline-flex;
-    }
-    .convert-btn-group {
-      display: inline-flex;
-      align-items: stretch;
-      border-radius: 6px;
-    }
-    .convert-btn-group .btn-convert-main {
-      border-top-right-radius: 0;
-      border-bottom-right-radius: 0;
-      border-right: 1px solid rgba(255, 255, 255, 0.22);
-    }
-    .convert-btn-group .btn-convert-arrow {
-      border-top-left-radius: 0;
-      border-bottom-left-radius: 0;
-      padding: 5px 8px;
-      font-size: 11px;
     }
     .convert-popover {
       position: absolute;
@@ -534,26 +565,42 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     }
     .btn-popover-convert {
       width: 100%;
+      height: 32px;
       justify-content: center;
-      padding: 7px;
+      padding: 0 12px;
     }
     .btn-group {
-      display: flex;
+      display: inline-flex;
+      align-items: center;
       background: var(--bg-surface);
-      padding: 2px;
+      border: 1px solid var(--border-color);
       border-radius: 6px;
-      gap: 2px;
+      height: 28px;
+      box-sizing: border-box;
+      padding: 0;
+      gap: 0;
+      overflow: hidden;
     }
     .btn-group .btn-icon {
       background: transparent;
       border: none;
       color: var(--text-muted);
-      padding: 4px 10px;
-      border-radius: 4px;
+      height: 100%;
+      box-sizing: border-box;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 10px;
+      border-radius: 0;
       font-size: 12px;
+      line-height: 1;
       cursor: pointer;
       font-weight: 500;
       transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .btn-group .btn-icon:not(:last-child) {
+      border-right: 1px solid var(--border-color);
     }
     .btn-group .btn-icon.active {
       background: var(--accent-blue);
@@ -629,16 +676,41 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       flex: 1;
       display: flex;
       flex-direction: column;
-      border-right: 1px solid var(--border-color);
+      border: none;
       background: var(--bg-editor);
-      min-width: 240px;
+      min-width: 180px;
       overflow: hidden;
       position: relative;
     }
 
     .workspace.rtl-layout .editor-pane {
-      border-right: none;
-      border-left: 1px solid var(--border-color);
+      border: none;
+    }
+
+    .workspace-splitter {
+      width: 5px;
+      background: var(--border-color);
+      cursor: col-resize;
+      flex-shrink: 0;
+      position: relative;
+      transition: background 0.15s ease;
+      user-select: none;
+      z-index: 10;
+    }
+
+    .workspace-splitter:hover,
+    .workspace-splitter.dragging {
+      background: var(--accent-blue);
+    }
+
+    .workspace-splitter::after {
+      content: '';
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: -4px;
+      right: -4px;
+      cursor: col-resize;
     }
 
     #editor-textarea {
@@ -654,9 +726,13 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       line-height: calc(var(--editor-font-size, 14.5px) * 1.72);
       direction: rtl;
       unicode-bidi: plaintext;
+      text-align: start;
       user-select: text;
       white-space: pre-wrap;
+      word-break: break-word;
+      overflow-wrap: break-word;
       overflow-y: auto;
+      overflow-x: hidden;
       tab-size: 2;
     }
 
@@ -664,14 +740,40 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       flex: 1;
       background: var(--bg-preview);
       padding: 24px 32px;
-      overflow: auto;
-      min-width: 240px;
-      user-select: text;
+      overflow-y: auto;
+      overflow-x: hidden;
+      min-width: 180px;
       direction: rtl;
       line-height: 1.85;
       font-family: var(--font-persian);
       font-size: var(--preview-font-size, 14px);
+      word-break: break-word;
+      overflow-wrap: break-word;
       position: relative;
+      cursor: text;
+      outline: none;
+    }
+
+    .preview-pane,
+    .preview-pane * {
+      user-select: text !important;
+      -webkit-user-select: text !important;
+    }
+
+    .preview-pane ::selection {
+      background: rgba(37, 99, 235, 0.35);
+      color: inherit;
+    }
+
+    [data-theme="light"] .preview-pane ::selection {
+      background: rgba(37, 99, 235, 0.25);
+      color: inherit;
+    }
+
+    .preview-pane a {
+      color: var(--accent-blue);
+      text-decoration: underline;
+      cursor: pointer;
     }
 
     /* Preview Markdown Styling */
@@ -695,6 +797,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     .preview-pane p {
       margin-bottom: 14px;
       font-size: var(--preview-font-size, 14px);
+      text-align: start;
       unicode-bidi: plaintext;
     }
     .preview-pane hr {
@@ -709,7 +812,53 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     }
     .preview-pane li {
       margin-bottom: 6px;
+      text-align: start;
       unicode-bidi: plaintext;
+    }
+
+    /* Directional Alignment Rules */
+    .preview-pane p[dir="ltr"],
+    .preview-pane li[dir="ltr"],
+    .preview-pane h1[dir="ltr"],
+    .preview-pane h2[dir="ltr"],
+    .preview-pane h3[dir="ltr"],
+    .preview-pane h4[dir="ltr"],
+    .preview-pane blockquote[dir="ltr"],
+    .preview-pane ul[dir="ltr"],
+    .preview-pane ol[dir="ltr"],
+    .preview-pane table[dir="ltr"],
+    .preview-pane th[dir="ltr"],
+    .preview-pane td[dir="ltr"],
+    .preview-pane[dir="ltr"] p:not([dir="rtl"]),
+    .preview-pane[dir="ltr"] li:not([dir="rtl"]),
+    .preview-pane[dir="ltr"] h1:not([dir="rtl"]),
+    .preview-pane[dir="ltr"] h2:not([dir="rtl"]),
+    .preview-pane[dir="ltr"] h3:not([dir="rtl"]),
+    .preview-pane[dir="ltr"] h4:not([dir="rtl"]) {
+      direction: ltr;
+      text-align: left;
+    }
+
+    .preview-pane p[dir="rtl"],
+    .preview-pane li[dir="rtl"],
+    .preview-pane h1[dir="rtl"],
+    .preview-pane h2[dir="rtl"],
+    .preview-pane h3[dir="rtl"],
+    .preview-pane h4[dir="rtl"],
+    .preview-pane blockquote[dir="rtl"],
+    .preview-pane ul[dir="rtl"],
+    .preview-pane ol[dir="rtl"],
+    .preview-pane table[dir="rtl"],
+    .preview-pane th[dir="rtl"],
+    .preview-pane td[dir="rtl"],
+    .preview-pane[dir="rtl"] p:not([dir="ltr"]),
+    .preview-pane[dir="rtl"] li:not([dir="ltr"]),
+    .preview-pane[dir="rtl"] h1:not([dir="ltr"]),
+    .preview-pane[dir="rtl"] h2:not([dir="ltr"]),
+    .preview-pane[dir="rtl"] h3:not([dir="ltr"]),
+    .preview-pane[dir="rtl"] h4:not([dir="ltr"]) {
+      direction: rtl;
+      text-align: right;
     }
 
     /* Code styling */
@@ -721,6 +870,10 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       border-radius: 4px;
       direction: ltr;
       display: inline-block;
+      max-width: 100%;
+      white-space: pre-wrap;
+      word-break: break-word;
+      overflow-wrap: break-word;
     }
     .preview-pane pre {
       background: #020617;
@@ -728,7 +881,11 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       border-radius: 8px;
       padding: 14px;
       margin: 14px 0;
-      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+      overflow-x: hidden;
       direction: ltr;
       text-align: left;
     }
@@ -737,6 +894,190 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       padding: 0;
       color: #e2e8f0;
       display: block;
+      white-space: pre-wrap;
+      word-break: break-word;
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+    }
+
+    /* KaTeX Math Styling */
+    .preview-pane .katex,
+    .preview-pane .katex-display,
+    .preview-pane .katex-inline {
+      direction: ltr !important;
+      unicode-bidi: isolate !important;
+    }
+    .preview-pane .katex-display {
+      margin: 16px 0;
+      padding: 10px 14px;
+      overflow-x: auto;
+      overflow-y: hidden;
+      text-align: center;
+    }
+    .preview-pane .katex-inline {
+      display: inline-block;
+      vertical-align: middle;
+      padding: 0 2px;
+    }
+    .preview-pane .katex {
+      color: var(--text-main);
+    }
+
+    /* In-Place Preview Block Editor */
+    .preview-pane [data-block] {
+      border-radius: 6px;
+      transition: box-shadow 0.14s ease, background-color 0.14s ease;
+    }
+    .preview-pane [data-block]:hover {
+      box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.25);
+    }
+    .inline-block-editor-wrap {
+      width: 100%;
+      margin: 10px 0;
+      border: 1.5px solid var(--border-focus);
+      border-radius: 8px;
+      background: var(--bg-editor);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22), 0 0 0 3px rgba(59, 130, 246, 0.15);
+      overflow: hidden;
+    }
+    .inline-block-editor-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 10px;
+      background: var(--bg-secondary);
+      border-bottom: 1px solid var(--border-color);
+      font-family: var(--font-ui);
+      font-size: 11px;
+      color: var(--text-muted);
+      direction: ltr !important;
+      user-select: none !important;
+      -webkit-user-select: none !important;
+    }
+    .inline-block-editor-badge {
+      font-weight: 600;
+      color: #60a5fa;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    [data-theme="light"] .inline-block-editor-badge {
+      color: var(--accent-blue);
+    }
+    .inline-block-editor-hint {
+      font-size: 10.5px;
+      opacity: 0.85;
+    }
+    .inline-block-editor {
+      display: block;
+      width: 100%;
+      border: none;
+      outline: none;
+      background: var(--bg-editor);
+      color: var(--text-main);
+      font-family: var(--font-persian);
+      font-size: var(--preview-font-size, 14px);
+      line-height: 1.75;
+      padding: 10px 14px;
+      resize: vertical;
+      min-height: 44px;
+      overflow-y: hidden;
+      tab-size: 2;
+    }
+    .inline-block-editor.is-mono {
+      font-family: var(--font-mono);
+      font-size: calc(var(--preview-font-size, 14px) * 0.92);
+      line-height: 1.6;
+    }
+
+    /* Mermaid Diagrams */
+    .mermaid-wrap {
+      position: relative;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 24px 14px 16px 14px;
+      margin: 16px 0;
+      overflow-x: auto;
+      direction: ltr !important;
+    }
+    .mermaid-actions {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      display: flex;
+      gap: 6px;
+      opacity: 0.7;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 10;
+    }
+    .mermaid-wrap:hover .mermaid-actions {
+      opacity: 1;
+    }
+    .mermaid-action-btn {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-color);
+      color: var(--text-muted);
+      border-radius: 5px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-family: var(--font-ui);
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+      transition: all 0.15s ease;
+      user-select: none;
+      white-space: nowrap;
+    }
+    .mermaid-action-btn:hover {
+      background: var(--bg-surface);
+      color: var(--text-main);
+      border-color: var(--accent-blue);
+      transform: translateY(-1px);
+    }
+    .mermaid-action-btn:active {
+      transform: translateY(0);
+    }
+    .mermaid-action-btn:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+    .mermaid {
+      text-align: center;
+      direction: ltr !important;
+      unicode-bidi: isolate !important;
+      margin: 0;
+      padding: 0;
+      background: transparent !important;
+      border: none !important;
+      font-family: inherit;
+      width: 100%;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .mermaid svg {
+      max-width: 100% !important;
+      height: auto !important;
+      font-family: var(--font-persian), 'Segoe UI', Tahoma, sans-serif !important;
+    }
+    .mermaid .node text,
+    .mermaid .node foreignObject div,
+    .mermaid .label text,
+    .mermaid .label foreignObject div {
+      font-family: var(--font-persian), 'Segoe UI', Tahoma, sans-serif !important;
+      font-size: var(--mermaid-font-size, 18px) !important;
+      text-align: center;
+      line-height: 1.5;
+    }
+    .mermaid .edgeLabel text,
+    .mermaid .edgeLabel foreignObject div {
+      font-family: var(--font-persian), 'Segoe UI', Tahoma, sans-serif !important;
+      font-size: calc(var(--mermaid-font-size, 18px) * 0.85) !important;
+      text-align: center;
     }
 
     /* Tables */
@@ -766,8 +1107,9 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       bottom: 0;
       inset-inline-end: 0;
       width: 8px;
-      cursor: col-resize;
-      user-select: none;
+      cursor: col-resize !important;
+      user-select: none !important;
+      -webkit-user-select: none !important;
       z-index: 5;
     }
     .table-col-resizer::after {
@@ -831,6 +1173,9 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     .callout-warning .callout-title { color: #fbbf24; }
     .callout-caution, .callout-danger { border-inline-start-color: #ef4444; background: rgba(239, 68, 68, 0.08); }
     .callout-caution .callout-title, .callout-danger .callout-title { color: #f87171; }
+    .callout-important { border-inline-start-color: #8b5cf6; background: rgba(139, 92, 246, 0.08); }
+    .callout-important .callout-title { color: #a78bfa; }
+    .callout > *:last-child { margin-bottom: 0; }
 
     /* Task lists */
     .preview-pane input[type="checkbox"] {
@@ -919,18 +1264,24 @@ EDITOR_HTML = r"""<!DOCTYPE html>
 
     /* View modes */
     .mode-editor-only .preview-pane { display: none !important; }
-    .mode-editor-only .editor-pane { border: none !important; }
+    .mode-editor-only .workspace-splitter,
+    .mode-preview-only .workspace-splitter { display: none !important; }
+    .mode-editor-only .editor-pane {
+      border: none !important;
+      width: 100% !important;
+      flex: 1 1 auto !important;
+    }
     .mode-preview-only .editor-pane { display: none !important; }
+    .mode-preview-only .preview-pane {
+      width: 100% !important;
+      flex: 1 1 auto !important;
+    }
   </style>
 </head>
 <body data-theme="dark">
 
   <!-- Header Bar -->
   <header>
-    <div class="header-left">
-      <span class="save-status status-saved" id="lbl-save-status">● Saved</span>
-    </div>
-
     <div class="header-search">
       <div class="search-box-wrapper">
         <span class="search-icon" title="Find in document (Ctrl+F)">🔍</span>
@@ -951,9 +1302,8 @@ EDITOR_HTML = r"""<!DOCTYPE html>
 
     <div class="header-right">
       <div class="btn-group">
-        <button class="btn-icon active" id="btn-mode-split" title="Side-by-side view">Split</button>
-        <button class="btn-icon" id="btn-mode-editor" title="Editor only">Editor</button>
-        <button class="btn-icon" id="btn-mode-preview" title="Preview only">Preview</button>
+        <button class="btn-icon active" id="btn-mode-editor" title="Toggle Editor pane">Editor</button>
+        <button class="btn-icon active" id="btn-mode-preview" title="Toggle Preview pane">Preview</button>
       </div>
 
       <button class="btn btn-rtl-toggle" id="btn-dir-toggle" title="RTL Layout & Direction (Alt+D)" aria-pressed="true">
@@ -967,12 +1317,9 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       </button>
       <button class="btn" id="btn-theme-toggle" title="Toggle Theme">🌓</button>
       <button class="btn" id="btn-reload" title="Reload from disk (Ctrl+R / F5)">🔄 Reload</button>
-      <button class="btn" id="btn-open-folder" title="Reveal in File Explorer">📂 Folder</button>
+      <button class="btn" id="btn-open-folder" title="Reveal in File Explorer">📂</button>
       <div class="convert-widget" id="convert-widget">
-        <div class="convert-btn-group">
-          <button class="btn btn-teal btn-convert-main" id="btn-convert" title="Convert document">🚀 Convert</button>
-          <button class="btn btn-teal btn-convert-arrow" id="btn-convert-settings" title="Conversion Settings">⚙️</button>
-        </div>
+        <button class="btn btn-teal" id="btn-convert" title="Convert document">🚀 Convert</button>
 
         <div class="convert-popover" id="convert-popover">
           <div class="popover-header">
@@ -981,15 +1328,15 @@ EDITOR_HTML = r"""<!DOCTYPE html>
           </div>
 
           <div class="popover-section">
-            <span class="section-label">Engine / Template</span>
+            <span class="section-label">Style / Template</span>
             <div class="option-pill-group" id="group-engine">
               <button type="button" class="option-pill" data-engine="graphic">
                 <span class="pill-title">Modern Graphic</span>
-                <span class="pill-desc">HTML/Edge Engine</span>
+                <span class="pill-desc">Vazirmatn / Clean Tech</span>
               </button>
-              <button type="button" class="option-pill" data-engine="word">
-                <span class="pill-title">Classic Office</span>
-                <span class="pill-desc">Word Automation</span>
+              <button type="button" class="option-pill" data-engine="classic">
+                <span class="pill-title">Formal Classic</span>
+                <span class="pill-desc">Times / Nazanin Official</span>
               </button>
             </div>
           </div>
@@ -1022,12 +1369,26 @@ EDITOR_HTML = r"""<!DOCTYPE html>
             </div>
           </div>
 
+          <div class="popover-section">
+            <span class="section-label">Mermaid Flowcharts</span>
+            <div class="checkbox-group">
+              <label class="custom-checkbox">
+                <input type="checkbox" id="chk-mermaid-bt">
+                <span>Invert Direction: Bottom-to-Top (BT)</span>
+              </label>
+            </div>
+            <div class="popover-field-row" style="margin-top: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <label for="num-mermaid-font-size" style="font-size: 11.5px; color: var(--text-muted);">Font Size (px):</label>
+              <input type="number" id="num-mermaid-font-size" min="9" max="36" step="1" value="18" style="width: 60px; padding: 3px 6px; border: 1px solid var(--border-color); border-radius: 4px; background: var(--bg-surface); color: var(--text-main); font-size: 12px; text-align: center;">
+            </div>
+          </div>
+
           <div class="popover-footer">
             <button class="btn btn-teal btn-popover-convert" id="btn-popover-convert">🚀 Convert Now</button>
           </div>
         </div>
       </div>
-      <button class="btn btn-primary" id="btn-save" title="Save document (Ctrl+S)">💾 Save</button>
+      <button class="btn btn-save is-saved" id="btn-save" title="All changes saved (Ctrl+S)"><span class="save-check">✓</span> <span>Saved</span></button>
     </div>
   </header>
 
@@ -1052,6 +1413,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     <div class="tool-sep"></div>
     <button class="tool-btn" data-action="callout-note" title="Note Callout ([!NOTE])">ℹ️</button>
     <button class="tool-btn" data-action="callout-tip" title="Tip Callout ([!TIP])">💡</button>
+    <button class="tool-btn" data-action="callout-important" title="Important Callout ([!IMPORTANT])">🟣</button>
     <button class="tool-btn" data-action="callout-warning" title="Warning Callout ([!WARNING])">⚠️</button>
     <button class="tool-btn" data-action="callout-caution" title="Caution Callout ([!CAUTION])">🛑</button>
     <div class="tool-sep"></div>
@@ -1069,10 +1431,11 @@ EDITOR_HTML = r"""<!DOCTYPE html>
 
   <!-- Main Workspace -->
   <div class="workspace" id="workspace">
-    <div class="editor-pane">
+    <div class="editor-pane" id="editor-pane">
       <textarea id="editor-textarea" spellcheck="false" placeholder="Type or paste Markdown content here..."></textarea>
     </div>
-    <div class="preview-pane" id="preview-pane"></div>
+    <div class="workspace-splitter" id="workspace-splitter" title="تغییر عرض پنل‌ها"></div>
+    <div class="preview-pane" id="preview-pane" tabindex="0"></div>
   </div>
 
   <!-- Footer Status Bar -->
@@ -1101,7 +1464,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
   <script>
     const textarea = document.getElementById('editor-textarea');
     const preview = document.getElementById('preview-pane');
-    const lblSaveStatus = document.getElementById('lbl-save-status');
+    const btnSave = document.getElementById('btn-save');
     const btnDirToggle = document.getElementById('btn-dir-toggle');
     const statWords = document.getElementById('stat-words');
     const statChars = document.getElementById('stat-chars');
@@ -1130,44 +1493,200 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     let isRTL = true;
     let debounceTimer = null;
     const tableWidths = {};
+    const PERSIAN_CHAR_REGEX = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
 
-    // Setup marked custom renderer for block-aware data-line tracking
+    // Setup marked custom renderer for block-aware data-block and data-line tracking
     if (window.marked && typeof window.marked.use === 'function') {
       window.marked.use({
         breaks: true,
         gfm: true,
+        extensions: [
+          {
+            name: 'blockMath',
+            level: 'block',
+            start(src) {
+              const m = src.match(/(?:^|\n) {0,3}\$\$/);
+              return m ? m.index + (m[0].startsWith('\n') ? 1 : 0) : -1;
+            },
+            tokenizer(src, tokens) {
+              const match = src.match(/^ {0,3}\$\$([\s\S]+?)\$\$ *(?:\n+|$)/);
+              if (match) {
+                return {
+                  type: 'blockMath',
+                  raw: match[0],
+                  text: match[1].trim()
+                };
+              }
+            },
+            renderer(token) {
+              let attrs = '';
+              if (token.blockId !== undefined) attrs += ` data-block="${token.blockId}"`;
+              if (token.line !== undefined) attrs += ` data-line="${token.line}"`;
+              if (typeof window.katex !== 'undefined') {
+                try {
+                  return `<div class="katex-display ltr-isolate" dir="ltr"${attrs}>` +
+                         window.katex.renderToString(token.text, { displayMode: true, throwOnError: false }) +
+                         `</div>\n`;
+                } catch (e) {}
+              }
+              return `<div class="katex-display ltr-isolate" dir="ltr"${attrs}>` + escapeHtml(token.text) + `</div>\n`;
+            }
+          },
+          {
+            name: 'inlineMath',
+            level: 'inline',
+            start(src) { return src.indexOf('$'); },
+            tokenizer(src, tokens) {
+              if (src.startsWith('$$')) {
+                const m2 = src.match(/^\$\$((?:\\\$|[^\$])+?)\$\$/);
+                if (m2) {
+                  return {
+                    type: 'inlineMath',
+                    raw: m2[0],
+                    text: m2[1].trim(),
+                    displayMode: true
+                  };
+                }
+                return;
+              }
+              const match = src.match(/^\$((?:\\\$|[^\$\n])+?)\$/);
+              if (match) {
+                const content = match[1];
+                if (/^\d+(\.\d+)?\s+and\s+/.test(content)) return;
+                if (/^\s/.test(content) || /\s$/.test(content)) return;
+                return {
+                  type: 'inlineMath',
+                  raw: match[0],
+                  text: content,
+                  displayMode: false
+                };
+              }
+            },
+            renderer(token) {
+              if (typeof window.katex !== 'undefined') {
+                try {
+                  return '<span class="katex-inline ltr-isolate" dir="ltr">' +
+                         window.katex.renderToString(token.text, { displayMode: !!token.displayMode, throwOnError: false }) +
+                         '</span>';
+                } catch (e) {}
+              }
+              return '<span class="katex-inline ltr-isolate" dir="ltr">' + escapeHtml(token.text) + '</span>';
+            }
+          }
+        ],
         renderer: {
           heading(t) {
             const html = window.marked.Renderer.prototype.heading.call(this, t);
-            return t.line !== undefined ? html.replace(/^<h([1-6])/, `<h$1 data-line="${t.line}"`) : html;
+            const text = (typeof t === 'object' && t !== null) ? (t.text || t.raw || '') : String(t || '');
+            const hasPersian = PERSIAN_CHAR_REGEX.test(text);
+            let attrs = ` dir="${hasPersian ? 'rtl' : 'ltr'}"`;
+            if (t.blockId !== undefined) attrs += ` data-block="${t.blockId}"`;
+            if (t.line !== undefined) attrs += ` data-line="${t.line}"`;
+            return attrs ? html.replace(/^<h([1-6])/, `<h$1${attrs}`) : html;
           },
           table(t) {
             const html = window.marked.Renderer.prototype.table.call(this, t);
-            return t.line !== undefined ? html.replace(/^<table/, `<table data-line="${t.line}"`) : html;
+            let attrs = '';
+            if (t.blockId !== undefined) attrs += ` data-block="${t.blockId}"`;
+            if (t.line !== undefined) attrs += ` data-line="${t.line}"`;
+            return attrs ? html.replace(/^<table/, `<table${attrs}`) : html;
           },
-          code(t) {
-            const html = window.marked.Renderer.prototype.code.call(this, t);
-            return t.line !== undefined ? html.replace(/^<pre/, `<pre data-line="${t.line}"`) : html;
+          code(token, lang) {
+            const codeText = (typeof token === 'object' && token !== null) ? (token.text || '') : (token || '');
+            const codeLang = ((typeof token === 'object' && token !== null ? token.lang : lang) || '').trim().toLowerCase();
+            const blockId = (typeof token === 'object' && token !== null) ? token.blockId : undefined;
+            const line = (typeof token === 'object' && token !== null) ? token.line : undefined;
+
+            if (codeLang === 'mermaid') {
+              let attrs = '';
+              if (blockId !== undefined) attrs += ` data-block="${blockId}"`;
+              if (line !== undefined) attrs += ` data-line="${line}"`;
+              let renderedText = codeText;
+              const isBT = (typeof convertConfig !== 'undefined' && convertConfig.mermaid_bt);
+              if (isBT) {
+                renderedText = renderedText.replace(/^(graph|flowchart)\s+(TD|TB)\b/gmi, '$1 BT')
+                                           .replace(/^(graph|flowchart)\s*$/gmi, '$1 BT');
+              }
+              const rawAttr = ` data-mermaid-raw="${encodeURIComponent(codeText)}"`;
+              return `<div class="mermaid-wrap"${attrs}${rawAttr}>` +
+                     `<div class="mermaid-actions">` +
+                     `<button type="button" class="mermaid-action-btn btn-copy-mermaid" title="Copy high-res image to clipboard (Ctrl+V into Telegram, WhatsApp, Word)">` +
+                     `<span class="btn-icon">📋</span> <span class="btn-text">Copy Image</span>` +
+                     `</button>` +
+                     `<button type="button" class="mermaid-action-btn btn-save-mermaid" title="Save image as PNG file">` +
+                     `<span class="btn-icon">💾</span> <span class="btn-text">Save PNG</span>` +
+                     `</button>` +
+                     `</div>` +
+                     `<pre class="mermaid">${escapeHtml(renderedText)}</pre>` +
+                     `</div>`;
+            }
+
+            if (codeLang === 'math' || codeLang === 'latex' || codeLang === 'katex') {
+              let attrs = '';
+              if (blockId !== undefined) attrs += ` data-block="${blockId}"`;
+              if (line !== undefined) attrs += ` data-line="${line}"`;
+              if (typeof window.katex !== 'undefined') {
+                try {
+                  return `<div class="katex-display ltr-isolate" dir="ltr"${attrs}>` +
+                         window.katex.renderToString(codeText, { displayMode: true, throwOnError: false }) +
+                         `</div>\n`;
+                } catch (e) {}
+              }
+              return `<div class="katex-display ltr-isolate" dir="ltr"${attrs}>${escapeHtml(codeText)}</div>\n`;
+            }
+
+            const html = window.marked.Renderer.prototype.code.call(this, token, lang);
+            let attrs = '';
+            if (blockId !== undefined) attrs += ` data-block="${blockId}"`;
+            if (line !== undefined) attrs += ` data-line="${line}"`;
+            return attrs ? html.replace(/^<pre/, `<pre${attrs}`) : html;
           },
           blockquote(t) {
             const html = window.marked.Renderer.prototype.blockquote.call(this, t);
-            return t.line !== undefined ? html.replace(/^<blockquote/, `<blockquote data-line="${t.line}"`) : html;
+            const text = (typeof t === 'object' && t !== null) ? (t.text || t.raw || '') : String(t || '');
+            const hasPersian = PERSIAN_CHAR_REGEX.test(text);
+            let attrs = ` dir="${hasPersian ? 'rtl' : 'ltr'}"`;
+            if (t.blockId !== undefined) attrs += ` data-block="${t.blockId}"`;
+            if (t.line !== undefined) attrs += ` data-line="${t.line}"`;
+            return attrs ? html.replace(/^<blockquote/, `<blockquote${attrs}`) : html;
           },
           hr(t) {
             const html = window.marked.Renderer.prototype.hr.call(this, t);
-            return t.line !== undefined ? html.replace(/^<hr/, `<hr data-line="${t.line}"`) : html;
+            let attrs = '';
+            if (t.blockId !== undefined) attrs += ` data-block="${t.blockId}"`;
+            if (t.line !== undefined) attrs += ` data-line="${t.line}"`;
+            return attrs ? html.replace(/^<hr/, `<hr${attrs}`) : html;
           },
           paragraph(t) {
             const html = window.marked.Renderer.prototype.paragraph.call(this, t);
-            return t.line !== undefined ? html.replace(/^<p/, `<p data-line="${t.line}"`) : html;
+            const text = (typeof t === 'object' && t !== null) ? (t.text || t.raw || '') : String(t || '');
+            const hasPersian = PERSIAN_CHAR_REGEX.test(text);
+            let attrs = ` dir="${hasPersian ? 'rtl' : 'ltr'}"`;
+            if (t.blockId !== undefined) attrs += ` data-block="${t.blockId}"`;
+            if (t.line !== undefined) attrs += ` data-line="${t.line}"`;
+            return attrs ? html.replace(/^<p/, `<p${attrs}`) : html;
           },
           list(t) {
             const html = window.marked.Renderer.prototype.list.call(this, t);
-            return t.line !== undefined ? html.replace(/^<(ul|ol)/, `<$1 data-line="${t.line}"`) : html;
+            let attrs = '';
+            if (t.blockId !== undefined) attrs += ` data-block="${t.blockId}"`;
+            if (t.line !== undefined) attrs += ` data-line="${t.line}"`;
+            return attrs ? html.replace(/^<(ul|ol)/, `<$1${attrs}`) : html;
           },
           image(t) {
             const html = window.marked.Renderer.prototype.image.call(this, t);
-            return t.line !== undefined ? html.replace(/^<img/, `<img data-line="${t.line}"`) : html;
+            let attrs = '';
+            if (t.blockId !== undefined) attrs += ` data-block="${t.blockId}"`;
+            if (t.line !== undefined) attrs += ` data-line="${t.line}"`;
+            return attrs ? html.replace(/^<img/, `<img${attrs}`) : html;
+          },
+          html(t) {
+            const raw = window.marked.Renderer.prototype.html ? window.marked.Renderer.prototype.html.call(this, t) : (t.text || t.raw || '');
+            if (t.blockId !== undefined) {
+              const lineAttr = t.line !== undefined ? ` data-line="${t.line}"` : '';
+              return `<div data-block="${t.blockId}"${lineAttr}>${raw}</div>`;
+            }
+            return raw;
           }
         }
       });
@@ -1234,14 +1753,25 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       setTimeout(() => toast.classList.remove('show'), 2200);
     }
 
-    function setSavedStatus(saved) {
+    function setSavedStatus(saved, justSaved = false) {
       isDirty = !saved;
-      if (saved) {
-        lblSaveStatus.textContent = "● Saved";
-        lblSaveStatus.className = "save-status status-saved";
-      } else {
-        lblSaveStatus.textContent = "● Unsaved *";
-        lblSaveStatus.className = "save-status status-unsaved";
+      if (btnSave) {
+        if (saved) {
+          btnSave.className = "btn btn-save is-saved" + (justSaved ? " just-saved" : "");
+          btnSave.innerHTML = '<span class="save-check">✓</span> <span>Saved</span>';
+          btnSave.title = "All changes saved (Ctrl+S)";
+          if (justSaved) {
+            setTimeout(() => {
+              if (!isDirty && btnSave) {
+                btnSave.classList.remove('just-saved');
+              }
+            }, 1200);
+          }
+        } else {
+          btnSave.className = "btn btn-save is-unsaved";
+          btnSave.innerHTML = '<span class="save-dot">●</span> <span>Save *</span>';
+          btnSave.title = "Save changes (Ctrl+S) - Unsaved edits";
+        }
       }
     }
 
@@ -1251,24 +1781,60 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       return div.innerHTML;
     }
 
-    // Process GitHub callouts and badges (preserving data-line markers)
+    // Process GitHub callouts and badges (preserving data-block and data-line markers)
     function enhanceMarkdownHTML(html) {
-      html = html.replace(/<blockquote(\s+data-line="[^"]*")?>\s*<p(\s+data-line="[^"]*")?>\s*\[!(NOTE|INFO)\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, bqLine, pLine, t, content) => {
-        const lineAttr = bqLine || pLine || '';
-        return `<div class="callout callout-note"${lineAttr}><div class="callout-title">ℹ️ Note</div><p>${content}</p></div>`;
-      });
-      html = html.replace(/<blockquote(\s+data-line="[^"]*")?>\s*<p(\s+data-line="[^"]*")?>\s*\[!TIP\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, bqLine, pLine, content) => {
-        const lineAttr = bqLine || pLine || '';
-        return `<div class="callout callout-tip"${lineAttr}><div class="callout-title">💡 Tip</div><p>${content}</p></div>`;
-      });
-      html = html.replace(/<blockquote(\s+data-line="[^"]*")?>\s*<p(\s+data-line="[^"]*")?>\s*\[!WARNING\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, bqLine, pLine, content) => {
-        const lineAttr = bqLine || pLine || '';
-        return `<div class="callout callout-warning"${lineAttr}><div class="callout-title">⚠️ Warning</div><p>${content}</p></div>`;
-      });
-      html = html.replace(/<blockquote(\s+data-line="[^"]*")?>\s*<p(\s+data-line="[^"]*")?>\s*\[!(CAUTION|DANGER)\]\s*([\s\S]*?)<\/p>\s*<\/blockquote>/gi, (m, bqLine, pLine, t, content) => {
-        const lineAttr = bqLine || pLine || '';
-        return `<div class="callout callout-caution"${lineAttr}><div class="callout-title">🛑 Caution</div><p>${content}</p></div>`;
-      });
+      if (!html) return "";
+
+      const calloutConfig = {
+        NOTE: { cls: 'callout-note', title: 'ℹ️ Note' },
+        INFO: { cls: 'callout-note', title: 'ℹ️ Note' },
+        TIP: { cls: 'callout-tip', title: '💡 Tip' },
+        WARNING: { cls: 'callout-warning', title: '⚠️ Warning' },
+        CAUTION: { cls: 'callout-caution', title: '🛑 Caution' },
+        DANGER: { cls: 'callout-caution', title: '🛑 Caution' },
+        IMPORTANT: { cls: 'callout-important', title: '🟣 Important' }
+      };
+
+      if (html.includes('[!')) {
+        const container = document.createElement('div');
+        container.innerHTML = html;
+
+        const blockquotes = container.querySelectorAll('blockquote');
+        blockquotes.forEach(bq => {
+          const firstP = bq.firstElementChild;
+          if (!firstP || firstP.tagName !== 'P') return;
+
+          const m = firstP.innerHTML.match(/^\s*\[!(NOTE|INFO|TIP|WARNING|CAUTION|DANGER|IMPORTANT)\](?:\s*<br\s*\/?>)?\s*([\s\S]*)$/i);
+          if (!m) return;
+
+          const typeKey = m[1].toUpperCase();
+          const cfg = calloutConfig[typeKey] || calloutConfig.NOTE;
+          const rest = m[2].trim();
+
+          if (rest) {
+            firstP.innerHTML = rest;
+          } else {
+            firstP.remove();
+          }
+
+          const div = document.createElement('div');
+          Array.from(bq.attributes).forEach(attr => div.setAttribute(attr.name, attr.value));
+          div.className = ('callout ' + cfg.cls + ' ' + (div.className || '')).trim();
+
+          const titleDiv = document.createElement('div');
+          titleDiv.className = 'callout-title';
+          titleDiv.innerHTML = cfg.title;
+          div.appendChild(titleDiv);
+
+          while (bq.firstChild) {
+            div.appendChild(bq.firstChild);
+          }
+
+          bq.replaceWith(div);
+        });
+
+        html = container.innerHTML;
+      }
 
       html = html.replace(/\[(اولویت اول|مهم|ضروری|تکمیل|پیشنهادی|NEW|DONE|FIXED|IMPORTANT|NOTE)\]/g, '<span class="badge-pill">$1</span>');
 
@@ -1325,37 +1891,500 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    function updatePreview() {
+    function initMermaid(theme, fontSize) {
+      if (!window.mermaid) return;
+      const isDark = (theme || document.body.getAttribute('data-theme')) === 'dark';
+      const size = fontSize || (typeof convertConfig !== 'undefined' && convertConfig.mermaid_font_size ? convertConfig.mermaid_font_size : 18);
+      document.documentElement.style.setProperty('--mermaid-font-size', `${size}px`);
+      window.mermaid.initialize({
+        startOnLoad: false,
+        theme: isDark ? 'dark' : 'neutral',
+        fontFamily: 'var(--font-persian), "Segoe UI", Tahoma, sans-serif',
+        flowchart: { curve: 'basis', htmlLabels: true },
+        themeVariables: isDark ? {
+          darkMode: true,
+          fontSize: `${size}px`,
+          background: '#090d16',
+          primaryColor: '#1e293b',
+          primaryBorderColor: '#38bdf8',
+          primaryTextColor: '#f8fafc',
+          lineColor: '#94a3b8',
+          secondaryColor: '#0f172a',
+          tertiaryColor: '#334155'
+        } : {
+          darkMode: false,
+          fontSize: `${size}px`,
+          background: '#ffffff',
+          primaryColor: '#e0f2fe',
+          primaryBorderColor: '#0284c7',
+          primaryTextColor: '#0f172a',
+          lineColor: '#475569',
+          secondaryColor: '#f1f5f9',
+          tertiaryColor: '#f8fafc'
+        }
+      });
+    }
+
+    let isMermaidLoading = false;
+    async function ensureMermaidLoaded() {
+      if (window.mermaid) return true;
+      if (isMermaidLoading) return false;
+      const api = window.pywebview && window.pywebview.api;
+      if (!api || typeof api.get_mermaid_code !== 'function') return false;
+      isMermaidLoading = true;
+      try {
+        const code = await api.get_mermaid_code();
+        if (code) {
+          const s = document.createElement('script');
+          s.textContent = code;
+          document.head.appendChild(s);
+          initMermaid();
+          isMermaidLoading = false;
+          return typeof window.mermaid !== 'undefined';
+        }
+      } catch (err) {
+        console.warn("Failed to dynamically load Mermaid:", err);
+      }
+      isMermaidLoading = false;
+      return false;
+    }
+
+    let mermaidRenderId = 0;
+    async function renderMermaidDiagrams() {
+      const nodes = Array.from(preview.querySelectorAll('.mermaid:not([data-processed="true"])'));
+      if (!nodes.length) return;
+
+      if (!window.mermaid) {
+        const loaded = await ensureMermaidLoaded();
+        if (!loaded) return;
+      }
+
+      const curId = ++mermaidRenderId;
+      try {
+        await window.mermaid.run({
+          nodes: nodes,
+          suppressErrors: true
+        });
+        if (curId === mermaidRenderId) {
+          recomputeBlocks();
+        }
+      } catch (err) {
+        // Suppress syntax errors during active editing
+      }
+    }
+
+    function applyDirectionToElements() {
+      // Paragraphs, headings, list items, blockquotes, callouts:
+      // Any block with even one Persian/Arabic character is RTL, otherwise LTR.
+      const blocks = preview.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, blockquote, .callout');
+      blocks.forEach((el) => {
+        const hasPersian = PERSIAN_CHAR_REGEX.test(el.textContent || '');
+        el.setAttribute('dir', hasPersian ? 'rtl' : 'ltr');
+      });
+
+      // List containers: if any child item contains Persian, container is RTL
+      const lists = preview.querySelectorAll('ul, ol');
+      lists.forEach((list) => {
+        const hasPersian = PERSIAN_CHAR_REGEX.test(list.textContent || '');
+        list.setAttribute('dir', hasPersian ? 'rtl' : 'ltr');
+      });
+
+      // Tables & cells
+      const tables = preview.querySelectorAll('table');
+      tables.forEach((table) => {
+        const hasPersian = PERSIAN_CHAR_REGEX.test(table.textContent || '');
+        table.setAttribute('dir', hasPersian ? 'rtl' : 'ltr');
+        table.querySelectorAll('th, td').forEach((cell) => {
+          const cellHasPersian = PERSIAN_CHAR_REGEX.test(cell.textContent || '');
+          cell.setAttribute('dir', cellHasPersian ? 'rtl' : 'ltr');
+        });
+      });
+
+      // Ensure all KaTeX math containers maintain strict LTR isolation
+      preview.querySelectorAll('.katex-display, .katex-inline, .katex').forEach((el) => {
+        el.setAttribute('dir', 'ltr');
+      });
+    }
+
+    let activeInlineEditor = null;
+
+    function getBlockBadgeLabel(blockData, blockEl) {
+      if (!blockData) return 'Markdown';
+      if ((blockEl && blockEl.classList.contains('mermaid-wrap')) || blockData.lang === 'mermaid') {
+        return 'Mermaid Diagram';
+      }
+      if (blockData.type === 'blockMath' || ['math', 'latex', 'katex'].includes(blockData.lang)) {
+        return 'LaTeX Math';
+      }
+      if (blockData.type === 'code') {
+        return blockData.lang ? `Code (${blockData.lang})` : 'Code Block';
+      }
+      if (blockData.type === 'table') return 'Table';
+      if (blockEl && blockEl.classList.contains('callout')) return 'Callout';
+      if (blockData.type === 'blockquote') return 'Blockquote';
+      if (blockData.type === 'heading') return 'Heading';
+      if (blockData.type === 'list') return 'List';
+      if (blockData.type === 'hr') return 'Divider';
+      return 'Paragraph';
+    }
+
+    function autoResizeInlineEditor(inputEl) {
+      if (!inputEl) return;
+      inputEl.style.height = 'auto';
+      const targetH = Math.max(44, inputEl.scrollHeight + 2);
+      inputEl.style.height = targetH + 'px';
+    }
+
+    function commitActiveInlineEditor() {
+      if (!activeInlineEditor || activeInlineEditor.isClosing) return;
+      activeInlineEditor.isClosing = true;
+      const { blockData, blockEl, wrapEl, inputEl, originalText } = activeInlineEditor;
+      const newVal = inputEl.value.replace(/\r\n/g, '\n');
+
+      if (wrapEl && wrapEl.parentNode) {
+        wrapEl.parentNode.removeChild(wrapEl);
+      }
+      if (blockEl) {
+        blockEl.style.display = '';
+      }
+      activeInlineEditor = null;
+
+      if (newVal === originalText) {
+        recomputeBlocks();
+        return;
+      }
+
+      const fullText = textarea.value;
+      let start = blockData.charStart;
+      let end = blockData.charEnd;
+      let replacement = newVal.replace(/\n+$/, '');
+
+      if (!replacement.trim()) {
+        if (end < fullText.length) {
+          while (end < fullText.length && (fullText[end] === '\n' || fullText[end] === '\r')) {
+            end++;
+          }
+        } else {
+          while (start > 0 && (fullText[start - 1] === '\n' || fullText[start - 1] === '\r')) {
+            start--;
+          }
+        }
+        replacement = '';
+      }
+
+      textarea.value = fullText.slice(0, start) + replacement + fullText.slice(end);
+      const newCursorPos = start + replacement.length;
+      textarea.setSelectionRange(newCursorPos, newCursorPos);
+
+      setSavedStatus(false);
+      updatePreview(true);
+      pushHistory();
+    }
+
+    function cancelActiveInlineEditor() {
+      if (!activeInlineEditor || activeInlineEditor.isClosing) return;
+      activeInlineEditor.isClosing = true;
+      const { blockEl, wrapEl } = activeInlineEditor;
+      if (wrapEl && wrapEl.parentNode) {
+        wrapEl.parentNode.removeChild(wrapEl);
+      }
+      if (blockEl) {
+        blockEl.style.display = '';
+      }
+      activeInlineEditor = null;
+      recomputeBlocks();
+    }
+
+    function openInlineBlockEditor(blockEl, event) {
+      if (!blockEl) return;
+      if (activeInlineEditor) {
+        if (activeInlineEditor.wrapEl && activeInlineEditor.wrapEl.contains(blockEl)) return;
+        commitActiveInlineEditor();
+        const blockIdStr = blockEl.getAttribute('data-block');
+        if (blockIdStr !== null) {
+          blockEl = preview.querySelector(`[data-block="${blockIdStr}"]`);
+        }
+        if (!blockEl) return;
+      }
+
+      const blockId = parseInt(blockEl.getAttribute('data-block'), 10);
+      if (isNaN(blockId) || !blockTokensData[blockId]) return;
+      const blockData = blockTokensData[blockId];
+      if (blockData.charStart === undefined || blockData.charEnd === undefined) return;
+
+      let targetSelection = null;
+      const rawSource = blockData.sourceRaw.replace(/\r\n/g, '\n');
+
+      const clickedKatex = (event && event.target && event.target.closest) ? event.target.closest('.katex-inline') : null;
+      if (clickedKatex && blockEl.contains(clickedKatex)) {
+        const allInlineKatex = Array.from(blockEl.querySelectorAll('.katex-inline'));
+        const kIdx = allInlineKatex.indexOf(clickedKatex);
+        const mathRegex = /\$\$((?:\\\$|[^\$])+?)\$\$|\$((?:\\\$|[^\$\n])+?)\$/g;
+        let m;
+        let count = 0;
+        while ((m = mathRegex.exec(rawSource)) !== null) {
+          if (count === kIdx) {
+            const delimLen = m[0].startsWith('$$') ? 2 : 1;
+            targetSelection = {
+              start: m.index + delimLen,
+              end: m.index + m[0].length - delimLen
+            };
+            break;
+          }
+          count++;
+        }
+      }
+
+      if (!targetSelection) {
+        const sel = window.getSelection ? window.getSelection() : null;
+        const selWord = sel ? sel.toString().trim() : '';
+        if (selWord && selWord.length >= 2) {
+          const wordIdx = rawSource.indexOf(selWord);
+          if (wordIdx !== -1) {
+            targetSelection = { start: wordIdx, end: wordIdx + selWord.length };
+          }
+        }
+      }
+
+      if (window.getSelection) {
+        try { window.getSelection().removeAllRanges(); } catch (e) {}
+      }
+
+      const wrapEl = document.createElement('div');
+      wrapEl.className = 'inline-block-editor-wrap';
+
+      const barEl = document.createElement('div');
+      barEl.className = 'inline-block-editor-bar';
+      barEl.addEventListener('mousedown', (e) => e.preventDefault());
+
+      const badgeEl = document.createElement('span');
+      badgeEl.className = 'inline-block-editor-badge';
+      badgeEl.textContent = getBlockBadgeLabel(blockData, blockEl);
+
+      const hintEl = document.createElement('span');
+      hintEl.className = 'inline-block-editor-hint';
+      hintEl.textContent = 'Esc: Cancel  •  Ctrl+Enter / Click outside: Save';
+
+      barEl.appendChild(badgeEl);
+      barEl.appendChild(hintEl);
+
+      const inputEl = document.createElement('textarea');
+      inputEl.className = 'inline-block-editor';
+      const isMonoBlock = ['code', 'table', 'blockMath', 'html'].includes(blockData.type);
+      if (isMonoBlock) {
+        inputEl.classList.add('is-mono');
+      }
+
+      inputEl.value = rawSource;
+      const forceLtr = blockData.type === 'code' || blockData.type === 'blockMath';
+      const updateInputDir = () => {
+        if (forceLtr) {
+          inputEl.setAttribute('dir', 'ltr');
+        } else {
+          const hasPersian = PERSIAN_CHAR_REGEX.test(inputEl.value || '');
+          inputEl.setAttribute('dir', hasPersian ? 'rtl' : 'ltr');
+        }
+      };
+      updateInputDir();
+
+      wrapEl.appendChild(barEl);
+      wrapEl.appendChild(inputEl);
+
+      blockEl.style.display = 'none';
+      blockEl.parentNode.insertBefore(wrapEl, blockEl);
+
+      activeInlineEditor = {
+        blockData,
+        blockEl,
+        wrapEl,
+        inputEl,
+        originalText: rawSource,
+        isClosing: false
+      };
+
+      autoResizeInlineEditor(inputEl);
+      inputEl.focus({ preventScroll: true });
+
+      if (targetSelection) {
+        inputEl.setSelectionRange(targetSelection.start, targetSelection.end);
+      } else {
+        inputEl.setSelectionRange(rawSource.length, rawSource.length);
+      }
+
+      inputEl.addEventListener('input', () => {
+        updateInputDir();
+        autoResizeInlineEditor(inputEl);
+      });
+
+      inputEl.addEventListener('keydown', (e) => {
+        const isCtrlOrCmd = (e.ctrlKey || e.metaKey);
+        const key = (e.key || '').toLowerCase();
+        const code = e.code || '';
+
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          cancelActiveInlineEditor();
+          return;
+        }
+        if (e.key === 'Enter' && (isCtrlOrCmd || (blockData.type === 'heading' && !e.shiftKey))) {
+          e.preventDefault();
+          e.stopPropagation();
+          commitActiveInlineEditor();
+          return;
+        }
+        if (e.key === 'Tab') {
+          e.preventDefault();
+          const s = inputEl.selectionStart;
+          const end = inputEl.selectionEnd;
+          inputEl.value = inputEl.value.substring(0, s) + '  ' + inputEl.value.substring(end);
+          inputEl.setSelectionRange(s + 2, s + 2);
+          autoResizeInlineEditor(inputEl);
+          return;
+        }
+        if (isCtrlOrCmd && (code === 'KeyB' || key === 'b' || key === 'ذ')) {
+          e.preventDefault();
+          e.stopPropagation();
+          const s = inputEl.selectionStart;
+          const end = inputEl.selectionEnd;
+          const selText = inputEl.value.substring(s, end);
+          inputEl.value = inputEl.value.substring(0, s) + '**' + selText + '**' + inputEl.value.substring(end);
+          inputEl.setSelectionRange(s + 2, end + 2);
+          autoResizeInlineEditor(inputEl);
+          return;
+        }
+        if (isCtrlOrCmd && (code === 'KeyI' || key === 'i' || key === 'ه')) {
+          e.preventDefault();
+          e.stopPropagation();
+          const s = inputEl.selectionStart;
+          const end = inputEl.selectionEnd;
+          const selText = inputEl.value.substring(s, end);
+          inputEl.value = inputEl.value.substring(0, s) + '*' + selText + '*' + inputEl.value.substring(end);
+          inputEl.setSelectionRange(s + 1, end + 1);
+          autoResizeInlineEditor(inputEl);
+          return;
+        }
+      });
+
+      inputEl.addEventListener('blur', () => {
+        commitActiveInlineEditor();
+      });
+
+      recomputeBlocks();
+    }
+
+    function updatePreview(preservePreviewScroll = false) {
+      if (activeInlineEditor && !activeInlineEditor.isClosing) {
+        activeInlineEditor.isClosing = true;
+        activeInlineEditor = null;
+      }
+      const savedPreviewScroll = preview.scrollTop;
       const text = textarea.value;
       const normalizedText = normalizeMarkdownMedia(text);
       if (window.marked) {
         try {
           if (typeof window.marked.lexer === 'function' && typeof window.marked.parser === 'function') {
             const tokens = window.marked.lexer(normalizedText);
-            let line = 0;
-            for (let i = 0; i < tokens.length; i++) {
-              tokens[i].line = line;
-              line += (tokens[i].raw.match(/\n/g) || []).length;
+            const lineStarts = [0];
+            for (let c = 0; c < text.length; c++) {
+              if (text.charCodeAt(c) === 10) {
+                lineStarts.push(c + 1);
+              }
             }
+            const getLineEndOffset = (lineIdx) => {
+              if (lineIdx + 1 < lineStarts.length) {
+                let end = lineStarts[lineIdx + 1] - 1;
+                if (end > lineStarts[lineIdx] && text.charCodeAt(end - 1) === 13) {
+                  end--;
+                }
+                return end;
+              }
+              return text.length;
+            };
+
+            let line = 0;
+            let normSearchPos = 0;
+            let blockIndex = 0;
+            const blockList = [];
+            let curBlock = null;
+            let leadingSpace = '';
+
+            for (let i = 0; i < tokens.length; i++) {
+              const t = tokens[i];
+              const idxInNorm = normalizedText.indexOf(t.raw, normSearchPos);
+              if (idxInNorm !== -1) {
+                for (let k = normSearchPos; k < idxInNorm; k++) {
+                  if (normalizedText.charCodeAt(k) === 10) line++;
+                }
+                normSearchPos = idxInNorm + t.raw.length;
+              }
+              const tokenStartLine = line;
+              const totalNewlines = (t.raw.match(/\n/g) || []).length;
+              line += totalNewlines;
+
+              if (t.type !== 'space' && t.type !== 'def') {
+                const trimmedRaw = t.raw.replace(/(?:\r?\n)+$/, '');
+                const contentNewlines = (trimmedRaw.match(/\n/g) || []).length;
+                const tokenEndLine = tokenStartLine + contentNewlines;
+                const charStart = lineStarts[Math.min(tokenStartLine, lineStarts.length - 1)] || 0;
+                const charEnd = getLineEndOffset(Math.min(tokenEndLine, lineStarts.length - 1));
+
+                t.blockId = blockIndex;
+                t.line = tokenStartLine;
+                curBlock = {
+                  id: blockIndex,
+                  type: t.type,
+                  lang: (t.lang || '').trim().toLowerCase(),
+                  charStart: charStart,
+                  charEnd: charEnd,
+                  sourceRaw: text.slice(charStart, charEnd),
+                  raw: leadingSpace + t.raw
+                };
+                leadingSpace = '';
+                blockList.push(curBlock);
+                blockIndex++;
+              } else if (curBlock) {
+                curBlock.raw += t.raw;
+              } else {
+                leadingSpace += t.raw;
+              }
+            }
+            if (leadingSpace && curBlock) {
+              curBlock.raw += leadingSpace;
+            }
+            blockTokensData = blockList;
+
             const rawHtml = window.marked.parser(tokens);
             preview.innerHTML = enhanceMarkdownHTML(rawHtml);
+            applyDirectionToElements();
+            updateMirrorContent(blockList);
           } else if (typeof window.marked.parse === 'function') {
             const rawHtml = window.marked.parse(normalizedText);
             preview.innerHTML = enhanceMarkdownHTML(rawHtml);
+            applyDirectionToElements();
           }
         } catch(e) {
           preview.innerHTML = `<pre style="white-space: pre-wrap;">${escapeHtml(text)}</pre>`;
         }
       } else {
         preview.innerText = text;
+        const hasPersian = PERSIAN_CHAR_REGEX.test(text || '');
+        preview.setAttribute('dir', hasPersian ? 'rtl' : 'ltr');
       }
       resolvePreviewImages();
+      renderMermaidDiagrams();
       if (searchInput && searchInput.value) {
         highlightPreview(searchInput.value, currentMatchIndex);
       }
       initTableResizers();
       updateStats();
-      syncPreviewToEditor();
+      recomputeBlocks();
+      if (preservePreviewScroll === true || activeScrollSource === 'preview') {
+        preview.scrollTop = savedPreviewScroll;
+        syncEditorFromPreview();
+      } else {
+        syncPreviewToEditor();
+      }
     }
 
     function initTableResizers() {
@@ -1589,6 +2618,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
           case 'quote': insertFormatting('> ', '', ''); break;
           case 'callout-note': insertFormatting('> [!NOTE]\n> ', '', ''); break;
           case 'callout-tip': insertFormatting('> [!TIP]\n> ', '', ''); break;
+          case 'callout-important': insertFormatting('> [!IMPORTANT]\n> ', '', ''); break;
           case 'callout-warning': insertFormatting('> [!WARNING]\n> ', '', ''); break;
           case 'callout-caution': insertFormatting('> [!CAUTION]\n> ', '', ''); break;
           case 'bullet': insertFormatting('- ', '', ''); break;
@@ -1607,6 +2637,23 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       const isCtrlOrCmd = (e.ctrlKey || e.metaKey);
       const key = (e.key || '').toLowerCase();
       const code = e.code || '';
+      const active = document.activeElement;
+      const isInlineEditor = Boolean(active && active.classList && active.classList.contains('inline-block-editor'));
+
+      // Ctrl + A -> Select all within preview pane when focused on preview (but not inside inline block editor)
+      if (isCtrlOrCmd && (code === 'KeyA' || key === 'a' || key === 'ش')) {
+        if (isInlineEditor) return;
+        const sel = window.getSelection();
+        const isInPreview = active === preview || preview.contains(active) || (sel && sel.rangeCount > 0 && (preview.contains(sel.anchorNode) || preview.contains(sel.focusNode)));
+        if (isInPreview && active !== textarea && (!active || (!active.closest('#search-box-wrapper') && !active.closest('#replace-box-wrapper')))) {
+          e.preventDefault();
+          const range = document.createRange();
+          range.selectNodeContents(preview);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          return;
+        }
+      }
 
       // Ctrl + F -> Focus search box
       if (isCtrlOrCmd && (code === 'KeyF' || key === 'f' || key === 'ب')) {
@@ -1624,6 +2671,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
 
       // Ctrl + K -> Insert Link
       if (isCtrlOrCmd && (code === 'KeyK' || key === 'k' || key === 'ن')) {
+        if (isInlineEditor) return;
         e.preventDefault();
         insertLink();
         return;
@@ -1639,6 +2687,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       // Ctrl + S -> Save
       if (isCtrlOrCmd && (code === 'KeyS' || key === 's' || key === 'س')) {
         e.preventDefault();
+        if (activeInlineEditor) commitActiveInlineEditor();
         saveDocument();
         return;
       }
@@ -1646,12 +2695,14 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       // Ctrl + R or F5 -> Reload from disk
       if ((isCtrlOrCmd && (code === 'KeyR' || key === 'r' || key === 'ق')) || e.key === 'F5') {
         e.preventDefault();
+        if (activeInlineEditor) cancelActiveInlineEditor();
         reloadFromDisk(false);
         return;
       }
 
       // Ctrl + Z / Ctrl + Shift + Z -> Undo / Redo
       if (isCtrlOrCmd && (code === 'KeyZ' || key === 'z' || key === 'ظ')) {
+        if (isInlineEditor) return;
         e.preventDefault();
         if (e.shiftKey) {
           redo();
@@ -1663,6 +2714,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
 
       // Ctrl + Y -> Redo
       if (isCtrlOrCmd && (code === 'KeyY' || key === 'y' || key === 'غ')) {
+        if (isInlineEditor) return;
         e.preventDefault();
         redo();
         return;
@@ -1697,6 +2749,14 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       }
     });
 
+    // Show confirmation toast when copying rendered text from preview pane
+    document.addEventListener('copy', () => {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && (preview.contains(sel.anchorNode) || preview.contains(sel.focusNode))) {
+        showToast("📋 Copied to clipboard", true);
+      }
+    });
+
     textarea.addEventListener('keydown', (e) => {
       const isCtrlOrCmd = (e.ctrlKey || e.metaKey);
       const key = (e.key || '').toLowerCase();
@@ -1728,7 +2788,10 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     function setDirection(rtl) {
       isRTL = rtl;
       textarea.style.direction = isRTL ? 'rtl' : 'ltr';
+      textarea.style.textAlign = isRTL ? 'start' : 'left';
       preview.style.direction = isRTL ? 'rtl' : 'ltr';
+      preview.style.textAlign = isRTL ? 'right' : 'left';
+      preview.setAttribute('dir', isRTL ? 'rtl' : 'ltr');
 
       if (isRTL) {
         workspace.classList.add('rtl-layout');
@@ -1750,24 +2813,129 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     }
     btnDirToggle.addEventListener('click', toggleDirection);
 
-    // View Modes
-    const btnModeSplit = document.getElementById('btn-mode-split');
+    // View Modes (Independent Toggles)
     const btnModeEditor = document.getElementById('btn-mode-editor');
     const btnModePreview = document.getElementById('btn-mode-preview');
 
+    let isEditorVisible = true;
+    let isPreviewVisible = true;
+
     function setViewMode(mode) {
+      isEditorVisible = mode !== 'preview';
+      isPreviewVisible = mode !== 'editor';
+      updateViewModeUI();
+    }
+
+    function togglePane(pane) {
+      if (isEditorVisible && isPreviewVisible) {
+        if (pane === 'editor') isEditorVisible = false;
+        else isPreviewVisible = false;
+      } else {
+        isEditorVisible = true;
+        isPreviewVisible = true;
+      }
+      updateViewModeUI();
+    }
+
+    function updateViewModeUI() {
+      const mode = !isEditorVisible ? 'preview' : !isPreviewVisible ? 'editor' : 'split';
+
       workspace.className = 'workspace ' + (isRTL ? 'rtl-layout ' : '') + 
         (mode === 'editor' ? 'mode-editor-only' : mode === 'preview' ? 'mode-preview-only' : '');
-      btnModeSplit.classList.toggle('active', mode === 'split');
-      btnModeEditor.classList.toggle('active', mode === 'editor');
-      btnModePreview.classList.toggle('active', mode === 'preview');
+
+      btnModeEditor.classList.toggle('active', isEditorVisible);
+      btnModePreview.classList.toggle('active', isPreviewVisible);
+
       if (mode === 'split') {
+        recomputeBlocks();
         syncPreviewToEditor();
       }
     }
-    btnModeSplit.addEventListener('click', () => setViewMode('split'));
-    btnModeEditor.addEventListener('click', () => setViewMode('editor'));
-    btnModePreview.addEventListener('click', () => setViewMode('preview'));
+
+    btnModeEditor.addEventListener('click', () => togglePane('editor'));
+    btnModePreview.addEventListener('click', () => togglePane('preview'));
+
+    // --- Draggable Workspace Splitter ---
+    const workspaceSplitter = document.getElementById('workspace-splitter');
+    const editorPane = document.getElementById('editor-pane');
+    let isSplitterDragging = false;
+
+    function applySplitRatio(ratioPercent) {
+      const clamped = Math.max(15, Math.min(85, ratioPercent));
+      editorPane.style.width = clamped.toFixed(2) + '%';
+      editorPane.style.flex = 'none';
+      preview.style.flex = '1 1 0';
+      try {
+        localStorage.setItem('md_converter_split_ratio', clamped.toFixed(2));
+      } catch (_) {}
+    }
+
+    try {
+      const savedRatio = localStorage.getItem('md_converter_split_ratio');
+      if (savedRatio) {
+        const val = parseFloat(savedRatio);
+        if (!isNaN(val) && val >= 15 && val <= 85) {
+          applySplitRatio(val);
+        }
+      }
+    } catch (_) {}
+
+    if (workspaceSplitter) {
+      workspaceSplitter.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        if (workspace.classList.contains('mode-editor-only') || workspace.classList.contains('mode-preview-only')) return;
+
+        isSplitterDragging = true;
+        try { workspaceSplitter.setPointerCapture(e.pointerId); } catch (_) {}
+        workspaceSplitter.classList.add('dragging');
+        document.body.style.cursor = 'col-resize';
+        document.body.style.userSelect = 'none';
+        textarea.style.pointerEvents = 'none';
+        preview.style.pointerEvents = 'none';
+
+        const onPointerMove = (moveEvent) => {
+          if (!isSplitterDragging) return;
+          const rect = workspace.getBoundingClientRect();
+          if (rect.width <= 0) return;
+
+          const minPx = Math.min(180, rect.width * 0.2);
+          // In RTL row-reverse, editor pane is anchored to the right edge
+          let editorWidthPx = isRTL ? (rect.right - moveEvent.clientX) : (moveEvent.clientX - rect.left);
+          editorWidthPx = Math.max(minPx, Math.min(rect.width - minPx, editorWidthPx));
+
+          const percent = (editorWidthPx / rect.width) * 100;
+          applySplitRatio(percent);
+        };
+
+        const onPointerUp = () => {
+          if (!isSplitterDragging) return;
+          isSplitterDragging = false;
+          try { workspaceSplitter.releasePointerCapture(e.pointerId); } catch (_) {}
+          workspaceSplitter.classList.remove('dragging');
+          document.body.style.cursor = '';
+          document.body.style.userSelect = '';
+          textarea.style.pointerEvents = '';
+          preview.style.pointerEvents = '';
+
+          window.removeEventListener('pointermove', onPointerMove);
+          window.removeEventListener('pointerup', onPointerUp);
+          window.removeEventListener('pointercancel', onPointerUp);
+
+          recomputeBlocks();
+          syncPreviewToEditor();
+        };
+
+        window.addEventListener('pointermove', onPointerMove);
+        window.addEventListener('pointerup', onPointerUp);
+        window.addEventListener('pointercancel', onPointerUp);
+      });
+
+      workspaceSplitter.addEventListener('dblclick', () => {
+        applySplitRatio(50);
+        recomputeBlocks();
+        syncPreviewToEditor();
+      });
+    }
 
     // --- Font Size & Zoom Controls ---
     let currentZoom = 1.0;
@@ -1786,6 +2954,10 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       try {
         localStorage.setItem('md_converter_font_zoom', currentZoom.toFixed(2));
       } catch (e) {}
+      setTimeout(() => {
+        recomputeBlocks();
+        syncPreviewToEditor();
+      }, 30);
     }
 
     function zoomIn() {
@@ -1828,169 +3000,370 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       }
     } catch (e) {}
 
-    // --- Smart Block-Aware Two-Way Synchronized Scrolling ---
-    let scrollSource = null;
-    let scrollTimer = null;
+    // --- Smart Block-Aware Continuous Two-Way Synchronized Scrolling ---
+    const mirror = document.createElement('div');
+    mirror.id = 'editor-scroll-mirror';
+    mirror.setAttribute('aria-hidden', 'true');
+    Object.assign(mirror.style, {
+      position: 'absolute',
+      top: '-99999px',
+      left: '-99999px',
+      visibility: 'hidden',
+      pointerEvents: 'none',
+      overflow: 'hidden',
+      boxSizing: 'border-box'
+    });
+    document.body.appendChild(mirror);
 
-    function getEditorTotalLines() {
-      return (textarea.value.match(/\n/g) || []).length + 1;
+    function syncMirrorStyle() {
+      const cs = window.getComputedStyle(textarea);
+      mirror.style.width = textarea.clientWidth + 'px';
+      mirror.style.paddingTop = cs.paddingTop;
+      mirror.style.paddingBottom = cs.paddingBottom;
+      mirror.style.paddingLeft = cs.paddingLeft;
+      mirror.style.paddingRight = cs.paddingRight;
+      mirror.style.fontFamily = cs.fontFamily;
+      mirror.style.fontSize = cs.fontSize;
+      mirror.style.lineHeight = cs.lineHeight;
+      mirror.style.fontWeight = cs.fontWeight;
+      mirror.style.letterSpacing = cs.letterSpacing;
+      mirror.style.wordSpacing = cs.wordSpacing;
+      mirror.style.direction = cs.direction;
+      mirror.style.unicodeBidi = cs.unicodeBidi;
+      mirror.style.textAlign = cs.textAlign;
+      mirror.style.whiteSpace = 'pre-wrap';
+      mirror.style.wordBreak = 'break-word';
+      mirror.style.overflowWrap = 'break-word';
+      mirror.style.tabSize = cs.tabSize;
     }
 
-    function getPreviewMarkers() {
-      const els = preview.querySelectorAll('[data-line]');
-      const markers = [];
-      const previewRect = preview.getBoundingClientRect();
-      const previewTop = previewRect.top;
-      const currentScroll = preview.scrollTop;
+    let editorBlocks = [];
+    let previewBlocks = [];
+    let blockTokensData = [];
 
-      for (let i = 0; i < els.length; i++) {
-        const el = els[i];
-        const line = parseFloat(el.getAttribute('data-line'));
-        if (!isNaN(line)) {
-          const rect = el.getBoundingClientRect();
-          const top = rect.top - previewTop + currentScroll;
-          markers.push({ line, top });
-        }
+    function updateMirrorContent(blockList) {
+      if (!mirror) return;
+      mirror.innerHTML = blockList.map(b => `<span id="m-blk-${b.id}">${escapeHtml(b.raw)}</span>`).join('');
+    }
+
+    function recomputeBlocks() {
+      if (workspace.classList.contains('mode-editor-only') || workspace.classList.contains('mode-preview-only')) {
+        return;
       }
-      markers.sort((a, b) => a.line - b.line);
-      return markers;
-    }
-
-    function syncPreviewToEditor() {
-      if (scrollSource === preview) return;
-      if (workspace.classList.contains('mode-editor-only') || workspace.classList.contains('mode-preview-only')) return;
-
-      const totalLines = getEditorTotalLines();
-      const editorMax = textarea.scrollHeight - textarea.clientHeight;
-      const previewMax = preview.scrollHeight - preview.clientHeight;
-      if (editorMax <= 0 || previewMax <= 0 || totalLines <= 1) return;
-
-      // Current line at top of textarea viewport
-      const currentLine = (textarea.scrollTop / editorMax) * (totalLines - 1);
-      const markers = getPreviewMarkers();
-
-      if (!markers.length) {
-        preview.scrollTop = (textarea.scrollTop / editorMax) * previewMax;
+      if (!blockTokensData.length) {
+        editorBlocks = [];
+        previewBlocks = [];
         return;
       }
 
-      let targetTop = 0;
-      if (currentLine <= markers[0].line) {
-        if (markers[0].line <= 0) {
-          targetTop = 0;
-        } else {
-          targetTop = (currentLine / markers[0].line) * markers[0].top;
-        }
-      } else if (currentLine >= markers[markers.length - 1].line) {
-        const last = markers[markers.length - 1];
-        const remainingLines = (totalLines - 1) - last.line;
-        if (remainingLines <= 0) {
-          targetTop = previewMax;
-        } else {
-          const ratio = (currentLine - last.line) / remainingLines;
-          targetTop = last.top + ratio * (preview.scrollHeight - last.top);
-        }
-      } else {
-        let prev = markers[0];
-        let next = markers[markers.length - 1];
-        for (let i = 0; i < markers.length - 1; i++) {
-          if (markers[i].line <= currentLine && markers[i + 1].line > currentLine) {
-            prev = markers[i];
-            next = markers[i + 1];
-            break;
+      syncMirrorStyle();
+      const mirrorRect = mirror.getBoundingClientRect();
+      const eBlocks = [];
+      for (let i = 0; i < blockTokensData.length; i++) {
+        const span = document.getElementById(`m-blk-${i}`);
+        if (span) {
+          const rects = span.getClientRects();
+          if (rects.length > 0) {
+            const top = rects[0].top - mirrorRect.top;
+            const bottom = rects[rects.length - 1].bottom - mirrorRect.top;
+            eBlocks.push({ id: i, top, bottom });
+          } else {
+            const prevBottom = eBlocks.length > 0 ? eBlocks[eBlocks.length - 1].bottom : 0;
+            eBlocks.push({ id: i, top: prevBottom, bottom: prevBottom });
           }
         }
-        const lineSpan = next.line - prev.line;
-        const ratio = lineSpan > 0 ? (currentLine - prev.line) / lineSpan : 0;
-        targetTop = prev.top + ratio * (next.top - prev.top);
       }
 
-      preview.scrollTop = Math.min(previewMax, Math.max(0, targetTop));
+      if (eBlocks.length > 0) {
+        eBlocks[0].top = 0;
+        for (let i = 0; i < eBlocks.length - 1; i++) {
+          const mid = (eBlocks[i].bottom + eBlocks[i + 1].top) / 2;
+          eBlocks[i].bottom = mid;
+          eBlocks[i + 1].top = mid;
+        }
+        eBlocks[eBlocks.length - 1].bottom = textarea.scrollHeight;
+      }
+      editorBlocks = eBlocks;
+
+      const previewRect = preview.getBoundingClientRect();
+      const pScroll = preview.scrollTop;
+      const pBlocks = [];
+      for (let i = 0; i < blockTokensData.length; i++) {
+        const el = preview.querySelector(`[data-block="${i}"]`);
+        if (el) {
+          const r = el.getBoundingClientRect();
+          const top = r.top - previewRect.top + pScroll;
+          const bottom = r.bottom - previewRect.top + pScroll;
+          pBlocks.push({ id: i, top, bottom });
+        } else {
+          const prevBottom = pBlocks.length > 0 ? pBlocks[pBlocks.length - 1].bottom : 0;
+          pBlocks.push({ id: i, top: prevBottom, bottom: prevBottom });
+        }
+      }
+
+      if (pBlocks.length > 0) {
+        pBlocks[0].top = 0;
+        for (let i = 0; i < pBlocks.length - 1; i++) {
+          const mid = (pBlocks[i].bottom + pBlocks[i + 1].top) / 2;
+          pBlocks[i].bottom = mid;
+          pBlocks[i + 1].top = mid;
+        }
+        pBlocks[pBlocks.length - 1].bottom = preview.scrollHeight;
+      }
+      previewBlocks = pBlocks;
+    }
+
+    function editorToPreview(editorScrollTop) {
+      const editorMax = textarea.scrollHeight - textarea.clientHeight;
+      const previewMax = preview.scrollHeight - preview.clientHeight;
+      if (editorMax <= 0 || previewMax <= 0 || !editorBlocks.length || !previewBlocks.length) {
+        return (editorMax > 0 && previewMax > 0) ? (editorScrollTop / editorMax) * previewMax : 0;
+      }
+      if (editorScrollTop <= 0) return 0;
+      if (editorScrollTop >= editorMax) return previewMax;
+
+      const viewRatio = editorScrollTop / editorMax;
+      const Y = editorScrollTop + viewRatio * textarea.clientHeight;
+
+      let blockIndex = 0;
+      for (let i = 0; i < editorBlocks.length; i++) {
+        if (Y >= editorBlocks[i].top && Y <= editorBlocks[i].bottom) {
+          blockIndex = i;
+          break;
+        } else if (Y < editorBlocks[i].top) {
+          blockIndex = Math.max(0, i - 1);
+          break;
+        } else if (i === editorBlocks.length - 1) {
+          blockIndex = i;
+        }
+      }
+
+      const eb = editorBlocks[blockIndex];
+      const pb = previewBlocks[blockIndex] || previewBlocks[previewBlocks.length - 1];
+      const eSpan = Math.max(1, eb.bottom - eb.top);
+      const alpha = Math.min(1, Math.max(0, (Y - eb.top) / eSpan));
+      const pSpan = Math.max(1, pb.bottom - pb.top);
+      const targetYPreview = pb.top + alpha * pSpan;
+
+      const targetPreviewScroll = targetYPreview * (previewMax / preview.scrollHeight);
+      return Math.min(previewMax, Math.max(0, targetPreviewScroll));
+    }
+
+    function previewToEditor(previewScrollTop) {
+      const editorMax = textarea.scrollHeight - textarea.clientHeight;
+      const previewMax = preview.scrollHeight - preview.clientHeight;
+      if (editorMax <= 0 || previewMax <= 0 || !editorBlocks.length || !previewBlocks.length) {
+        return (editorMax > 0 && previewMax > 0) ? (previewScrollTop / previewMax) * editorMax : 0;
+      }
+      if (previewScrollTop <= 0) return 0;
+      if (previewScrollTop >= previewMax) return editorMax;
+
+      const viewRatio = previewScrollTop / previewMax;
+      const Y_p = previewScrollTop + viewRatio * preview.clientHeight;
+
+      let blockIndex = 0;
+      for (let i = 0; i < previewBlocks.length; i++) {
+        if (Y_p >= previewBlocks[i].top && Y_p <= previewBlocks[i].bottom) {
+          blockIndex = i;
+          break;
+        } else if (Y_p < previewBlocks[i].top) {
+          blockIndex = Math.max(0, i - 1);
+          break;
+        } else if (i === previewBlocks.length - 1) {
+          blockIndex = i;
+        }
+      }
+
+      const pb = previewBlocks[blockIndex];
+      const eb = editorBlocks[blockIndex] || editorBlocks[editorBlocks.length - 1];
+      const pSpan = Math.max(1, pb.bottom - pb.top);
+      const alpha = Math.min(1, Math.max(0, (Y_p - pb.top) / pSpan));
+      const eSpan = Math.max(1, eb.bottom - eb.top);
+      const targetYEditor = eb.top + alpha * eSpan;
+
+      const targetEditorScroll = targetYEditor * (editorMax / textarea.scrollHeight);
+      return Math.min(editorMax, Math.max(0, targetEditorScroll));
+    }
+
+    let activeScrollSource = null;
+    let scrollReleaseTimer = null;
+
+    function syncPreviewToEditor() {
+      if (workspace.classList.contains('mode-editor-only') || workspace.classList.contains('mode-preview-only')) return;
+      const target = editorToPreview(textarea.scrollTop);
+      preview.scrollTop = target;
     }
 
     function syncEditorFromPreview() {
-      if (scrollSource === textarea) return;
       if (workspace.classList.contains('mode-editor-only') || workspace.classList.contains('mode-preview-only')) return;
-
-      const totalLines = getEditorTotalLines();
-      const editorMax = textarea.scrollHeight - textarea.clientHeight;
-      const previewMax = preview.scrollHeight - preview.clientHeight;
-      if (editorMax <= 0 || previewMax <= 0 || totalLines <= 1) return;
-
-      const currentTop = preview.scrollTop;
-      const markers = getPreviewMarkers();
-
-      if (!markers.length) {
-        textarea.scrollTop = (currentTop / previewMax) * editorMax;
-        return;
-      }
-
-      let targetLine = 0;
-      if (currentTop <= markers[0].top) {
-        if (markers[0].top <= 0) {
-          targetLine = 0;
-        } else {
-          targetLine = (currentTop / markers[0].top) * markers[0].line;
-        }
-      } else if (currentTop >= markers[markers.length - 1].top) {
-        const last = markers[markers.length - 1];
-        const remainingPixels = preview.scrollHeight - last.top;
-        const ratio = remainingPixels > 0 ? (currentTop - last.top) / remainingPixels : 1;
-        targetLine = last.line + ratio * ((totalLines - 1) - last.line);
-      } else {
-        let prev = markers[0];
-        let next = markers[markers.length - 1];
-        for (let i = 0; i < markers.length - 1; i++) {
-          if (markers[i].top <= currentTop && markers[i + 1].top > currentTop) {
-            prev = markers[i];
-            next = markers[i + 1];
-            break;
-          }
-        }
-        const pixelSpan = next.top - prev.top;
-        const ratio = pixelSpan > 0 ? (currentTop - prev.top) / pixelSpan : 0;
-        targetLine = prev.line + ratio * (next.line - prev.line);
-      }
-
-      const targetScroll = (targetLine / (totalLines - 1)) * editorMax;
-      textarea.scrollTop = Math.min(editorMax, Math.max(0, targetScroll));
+      const target = previewToEditor(preview.scrollTop);
+      textarea.scrollTop = target;
     }
 
     function handleEditorScroll() {
-      if (scrollSource && scrollSource !== textarea) return;
-      scrollSource = textarea;
-      clearTimeout(scrollTimer);
+      if (activeScrollSource === 'preview') return;
+      activeScrollSource = 'editor';
+      clearTimeout(scrollReleaseTimer);
 
       syncPreviewToEditor();
 
-      scrollTimer = setTimeout(() => {
-        scrollSource = null;
-      }, 50);
+      scrollReleaseTimer = setTimeout(() => {
+        activeScrollSource = null;
+      }, 100);
     }
 
     function handlePreviewScroll() {
-      if (scrollSource && scrollSource !== preview) return;
-      scrollSource = preview;
-      clearTimeout(scrollTimer);
+      if (activeScrollSource === 'editor') return;
+      activeScrollSource = 'preview';
+      clearTimeout(scrollReleaseTimer);
 
       syncEditorFromPreview();
 
-      scrollTimer = setTimeout(() => {
-        scrollSource = null;
-      }, 50);
+      scrollReleaseTimer = setTimeout(() => {
+        activeScrollSource = null;
+      }, 100);
     }
 
     textarea.addEventListener('scroll', handleEditorScroll, { passive: true });
     preview.addEventListener('scroll', handlePreviewScroll, { passive: true });
 
+    textarea.addEventListener('mouseenter', () => { activeScrollSource = 'editor'; });
+    textarea.addEventListener('pointerdown', () => { activeScrollSource = 'editor'; });
+    textarea.addEventListener('wheel', () => { activeScrollSource = 'editor'; }, { passive: true });
+    textarea.addEventListener('keydown', () => { activeScrollSource = 'editor'; });
+
+    preview.addEventListener('mouseenter', () => { activeScrollSource = 'preview'; });
+    preview.addEventListener('pointerdown', () => { activeScrollSource = 'preview'; });
+    preview.addEventListener('wheel', () => { activeScrollSource = 'preview'; }, { passive: true });
+
+    // Catch image load events to update preview measurements dynamically
+    preview.addEventListener('load', (e) => {
+      if (e.target && e.target.tagName === 'IMG') {
+        recomputeBlocks();
+        if (activeScrollSource === 'editor' || !activeScrollSource) {
+          syncPreviewToEditor();
+        }
+      }
+    }, true);
+
+    window.addEventListener('resize', () => {
+      recomputeBlocks();
+    });
+
+    if (window.ResizeObserver) {
+      const ro = new ResizeObserver(() => {
+        recomputeBlocks();
+      });
+      ro.observe(textarea);
+      ro.observe(preview);
+    }
+
+    // Mermaid Diagram Action Buttons (Copy Image to Clipboard & Save as PNG)
+    preview.addEventListener('click', async (e) => {
+      const copyBtn = e.target.closest('.btn-copy-mermaid');
+      const saveBtn = e.target.closest('.btn-save-mermaid');
+      if (!copyBtn && !saveBtn) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      const btn = copyBtn || saveBtn;
+      const wrap = btn.closest('.mermaid-wrap');
+      if (!wrap) return;
+
+      const rawEncoded = wrap.getAttribute('data-mermaid-raw');
+      if (!rawEncoded) return;
+      const code = decodeURIComponent(rawEncoded);
+      const fontSize = (typeof convertConfig !== 'undefined' && convertConfig.mermaid_font_size) ? convertConfig.mermaid_font_size : 18;
+      const isBT = (typeof convertConfig !== 'undefined' && convertConfig.mermaid_bt);
+      const api = window.pywebview && window.pywebview.api;
+      if (!api) {
+        showToast("Backend connection is initializing...", false);
+        return;
+      }
+
+      if (copyBtn) {
+        const origHtml = copyBtn.innerHTML;
+        copyBtn.innerHTML = '<span class="btn-icon">⏳</span> <span class="btn-text">Copying...</span>';
+        copyBtn.disabled = true;
+        try {
+          const res = await api.copy_mermaid_image(code, fontSize, isBT);
+          if (res && res.success) {
+            copyBtn.innerHTML = '<span class="btn-icon">✓</span> <span class="btn-text">Copied!</span>';
+            showToast("📋 Diagram image copied! Ready to paste (Ctrl+V) in Telegram/WhatsApp", true);
+            setTimeout(() => {
+              if (copyBtn.isConnected) {
+                copyBtn.innerHTML = origHtml;
+                copyBtn.disabled = false;
+              }
+            }, 2200);
+          } else {
+            showToast("Copy failed: " + ((res && res.error) || "Error"), false);
+            copyBtn.innerHTML = origHtml;
+            copyBtn.disabled = false;
+          }
+        } catch (err) {
+          showToast("Error copying image: " + err, false);
+          copyBtn.innerHTML = origHtml;
+          copyBtn.disabled = false;
+        }
+      } else if (saveBtn) {
+        const origHtml = saveBtn.innerHTML;
+        saveBtn.innerHTML = '<span class="btn-icon">⏳</span> <span class="btn-text">Saving...</span>';
+        saveBtn.disabled = true;
+        try {
+          const res = await api.save_mermaid_image(code, fontSize, isBT);
+          if (res && res.success) {
+            saveBtn.innerHTML = '<span class="btn-icon">✓</span> <span class="btn-text">Saved!</span>';
+            showToast("💾 Saved image: " + (res.filename || ""), true);
+            setTimeout(() => {
+              if (saveBtn.isConnected) {
+                saveBtn.innerHTML = origHtml;
+                saveBtn.disabled = false;
+              }
+            }, 2200);
+          } else if (res && res.cancelled) {
+            saveBtn.innerHTML = origHtml;
+            saveBtn.disabled = false;
+          } else {
+            showToast("Save failed: " + ((res && res.error) || "Error"), false);
+            saveBtn.innerHTML = origHtml;
+            saveBtn.disabled = false;
+          }
+        } catch (err) {
+          showToast("Error saving image: " + err, false);
+          saveBtn.innerHTML = origHtml;
+          saveBtn.disabled = false;
+        }
+      }
+    });
+
+    // Double-Click In-Place Preview Block Editing
+    preview.addEventListener('dblclick', (e) => {
+      if (e.target.closest('button, a, .mermaid-actions, .col-resizer, .inline-block-editor-wrap')) {
+        return;
+      }
+      const blockEl = e.target.closest('[data-block]');
+      if (!blockEl) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openInlineBlockEditor(blockEl, e);
+    });
+
     // Theme Toggle
     document.getElementById('btn-theme-toggle').addEventListener('click', () => {
       const cur = document.body.getAttribute('data-theme');
-      document.body.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
+      const next = cur === 'dark' ? 'light' : 'dark';
+      document.body.setAttribute('data-theme', next);
+      initMermaid(next);
+      updatePreview();
     });
 
     // Save File logic
     async function saveDocument() {
+      if (activeInlineEditor) {
+        commitActiveInlineEditor();
+      }
       const api = window.pywebview && window.pywebview.api;
       if (!api) {
         showToast("Backend connection is initializing...", false);
@@ -1999,7 +3372,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       try {
         const res = await api.save_file(textarea.value);
         if (res && res.success) {
-          setSavedStatus(true);
+          setSavedStatus(true, true);
           showToast(res.message || "File saved successfully");
         } else {
           showToast((res && res.error) || "Error saving file", false);
@@ -2008,7 +3381,9 @@ EDITOR_HTML = r"""<!DOCTYPE html>
         showToast("Error saving file: " + err, false);
       }
     }
-    document.getElementById('btn-save').addEventListener('click', saveDocument);
+    if (btnSave) {
+      btnSave.addEventListener('click', saveDocument);
+    }
 
     // Reload File from Disk & Auto-Sync
     let isReloading = false;
@@ -2036,7 +3411,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
         if (res && res.success && res.content !== undefined) {
           const scrollPos = textarea.scrollTop;
           textarea.value = res.content;
-          setSavedStatus(true);
+          setSavedStatus(true, true);
           updatePreview();
           pushHistory();
           textarea.scrollTop = scrollPos;
@@ -2052,7 +3427,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     }
 
     async function checkDiskModification() {
-      if (isCheckingDisk || isReloading) return;
+      if (isCheckingDisk || isReloading || activeInlineEditor) return;
       const api = window.pywebview && window.pywebview.api;
       if (!api || typeof api.check_file_modified !== 'function') return;
 
@@ -2115,33 +3490,40 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       engine: storageGet('md_conv_engine', 'graphic'),
       target: storageGet('md_conv_target', 'mobile'),
       pdf: storageGet('md_conv_pdf', 'true') !== 'false',
-      docx: storageGet('md_conv_docx', 'true') !== 'false'
+      docx: storageGet('md_conv_docx', 'true') !== 'false',
+      mermaid_bt: storageGet('md_mermaid_bt', 'false') === 'true',
+      mermaid_font_size: parseInt(storageGet('md_mermaid_font_size', '18'), 10) || 18
     };
 
     const convertWidget = document.getElementById('convert-widget');
     const convertPopover = document.getElementById('convert-popover');
-    const btnConvertSettings = document.getElementById('btn-convert-settings');
+    const btnMainConvert = document.getElementById('btn-convert');
     const btnClosePopover = document.getElementById('btn-close-popover');
     const btnPopoverConvert = document.getElementById('btn-popover-convert');
     const chkPdf = document.getElementById('chk-export-pdf');
     const chkDocx = document.getElementById('chk-export-docx');
+    const chkMermaidBt = document.getElementById('chk-mermaid-bt');
+    const numMermaidFontSize = document.getElementById('num-mermaid-font-size');
 
     function syncConvertUI() {
       try {
+        const curEng = (convertConfig.engine === 'word' || convertConfig.engine === 'classic') ? 'classic' : 'graphic';
         document.querySelectorAll('#group-engine .option-pill').forEach(pill => {
-          pill.classList.toggle('active', pill.getAttribute('data-engine') === convertConfig.engine);
+          pill.classList.toggle('active', pill.getAttribute('data-engine') === curEng);
         });
         document.querySelectorAll('#group-target .option-pill').forEach(pill => {
           pill.classList.toggle('active', pill.getAttribute('data-target') === convertConfig.target);
         });
         if (chkPdf) chkPdf.checked = convertConfig.pdf;
         if (chkDocx) chkDocx.checked = convertConfig.docx;
+        if (chkMermaidBt) chkMermaidBt.checked = convertConfig.mermaid_bt;
+        if (numMermaidFontSize) numMermaidFontSize.value = convertConfig.mermaid_font_size;
 
         const formats = [];
         if (convertConfig.pdf) formats.push('PDF');
         if (convertConfig.docx) formats.push('Word');
         const formatStr = formats.length ? formats.join(' & ') : 'None';
-        const engStr = convertConfig.engine === 'graphic' ? 'Modern Graphic' : 'Classic Word';
+        const engStr = curEng === 'graphic' ? 'Modern Graphic' : 'Formal Classic';
         const targetStr = convertConfig.target === 'mobile' ? 'Mobile' : 'A4';
         const btnConv = document.getElementById('btn-convert');
         if (btnConv) btnConv.title = `Convert to ${formatStr} (${engStr}, ${targetStr})`;
@@ -2180,8 +3562,41 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       });
     }
 
-    if (btnConvertSettings && convertPopover) {
-      btnConvertSettings.addEventListener('click', (e) => {
+    if (chkMermaidBt) {
+      chkMermaidBt.addEventListener('change', () => {
+        convertConfig.mermaid_bt = chkMermaidBt.checked;
+        storageSet('md_mermaid_bt', convertConfig.mermaid_bt ? 'true' : 'false');
+        updatePreview();
+      });
+    }
+
+    if (numMermaidFontSize) {
+      numMermaidFontSize.value = convertConfig.mermaid_font_size;
+      const applyFontSize = () => {
+        let val = parseInt(numMermaidFontSize.value, 10);
+        if (isNaN(val) || val < 8) val = 8;
+        if (val > 48) val = 48;
+        convertConfig.mermaid_font_size = val;
+        numMermaidFontSize.value = val;
+        storageSet('md_mermaid_font_size', String(val));
+        initMermaid(undefined, val);
+        updatePreview();
+      };
+      numMermaidFontSize.addEventListener('change', applyFontSize);
+      numMermaidFontSize.addEventListener('input', () => {
+        const val = parseInt(numMermaidFontSize.value, 10);
+        if (!isNaN(val) && val >= 8 && val <= 48) {
+          convertConfig.mermaid_font_size = val;
+          storageSet('md_mermaid_font_size', String(val));
+          initMermaid(undefined, val);
+          clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(updatePreview, 120);
+        }
+      });
+    }
+
+    if (btnMainConvert && convertPopover) {
+      btnMainConvert.addEventListener('click', (e) => {
         e.stopPropagation();
         convertPopover.classList.toggle('show');
       });
@@ -2200,6 +3615,9 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     });
 
     async function executeConversion() {
+      if (activeInlineEditor) {
+        commitActiveInlineEditor();
+      }
       if (!convertConfig.pdf && !convertConfig.docx) {
         showToast("Please select at least one format (PDF or Word) in settings", false);
         return;
@@ -2215,7 +3633,9 @@ EDITOR_HTML = r"""<!DOCTYPE html>
           engine: convertConfig.engine,
           target: convertConfig.target,
           export_docx: convertConfig.docx,
-          export_pdf: convertConfig.pdf
+          export_pdf: convertConfig.pdf,
+          mermaid_bt: convertConfig.mermaid_bt,
+          mermaid_font_size: convertConfig.mermaid_font_size
         });
         if (res && res.success) {
           showToast(res.message || "Document converted successfully!", true);
@@ -2225,8 +3645,6 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    const btnMainConvert = document.getElementById('btn-convert');
-    if (btnMainConvert) btnMainConvert.addEventListener('click', executeConversion);
     if (btnPopoverConvert) btnPopoverConvert.addEventListener('click', executeConversion);
 
     syncConvertUI();
@@ -2260,7 +3678,15 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       if (!query || !query.trim()) return;
       try {
         const queryLower = query.toLowerCase();
-        const walker = document.createTreeWalker(preview, NodeFilter.SHOW_TEXT, null, false);
+        const walker = document.createTreeWalker(preview, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            const p = node.parentElement;
+            if (p && p.closest('.katex, .mermaid, .mermaid-actions, .inline-block-editor-wrap')) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+          }
+        }, false);
         const textNodes = [];
         while (walker.nextNode()) {
           textNodes.push(walker.currentNode);
@@ -2568,6 +3994,9 @@ EDITOR_HTML = r"""<!DOCTYPE html>
             : /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(initData.content || "");
           setDirection(hasPersian);
 
+          if (window.mermaid) {
+            initMermaid();
+          }
           updatePreview();
           setSavedStatus(true);
         }
@@ -2708,13 +4137,26 @@ class MarkdownEditorAPI:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
-    def convert_file(self, engine="graphic", target="mobile", export_docx=True, export_pdf=True):
+    def get_mermaid_code(self):
+        try:
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            mermaid_path = os.path.join(base_dir, "mermaid.min.js")
+            if os.path.exists(mermaid_path):
+                with open(mermaid_path, "r", encoding="utf-8") as f:
+                    return f.read()
+        except Exception:
+            pass
+        return ""
+
+    def convert_file(self, engine="graphic", target="mobile", export_docx=True, export_pdf=True, mermaid_bt=False, mermaid_font_size=18):
         if isinstance(engine, dict):
             opts = engine
             engine = opts.get("engine", "graphic")
             target = opts.get("target", "mobile")
             export_docx = opts.get("export_docx", True)
             export_pdf = opts.get("export_pdf", True)
+            mermaid_bt = opts.get("mermaid_bt", False)
+            mermaid_font_size = opts.get("mermaid_font_size", 18)
 
         if not export_docx and not export_pdf:
             return {"success": False, "error": "Please select at least one output format (PDF or Word)."}
@@ -2724,7 +4166,7 @@ class MarkdownEditorAPI:
                 sys.path.insert(0, parent_dir)
             import md_Converter
             out_docx, out_pdf = md_Converter.convert_markdown_file(
-                self.file_path, engine=engine, target=target, export_docx=export_docx, export_pdf=export_pdf
+                self.file_path, engine=engine, target=target, export_docx=export_docx, export_pdf=export_pdf, mermaid_bt=mermaid_bt, mermaid_font_size=mermaid_font_size
             )
             success = bool(out_docx or out_pdf)
             names = []
@@ -2740,6 +4182,143 @@ class MarkdownEditorAPI:
             }
         except Exception as e:
             return {"success": False, "error": str(e)}
+
+    def copy_mermaid_image(self, code, font_size=18, is_bt=False):
+        try:
+            parent_dir = os.path.dirname(os.path.abspath(__file__))
+            if parent_dir not in sys.path:
+                sys.path.insert(0, parent_dir)
+            import md_Converter
+
+            if is_bt:
+                code = md_Converter.invert_mermaid_direction(code)
+
+            temp_dir = tempfile.gettempdir()
+            temp_png = os.path.join(temp_dir, f"mermaid_clip_{os.getpid()}_{int(time.time()*1000)}.png")
+            try:
+                ok = md_Converter.render_mermaid_to_png(code, temp_png, font_size=font_size)
+                if not ok or not os.path.isfile(temp_png):
+                    return {"success": False, "error": "Failed to render Mermaid image."}
+                clip_ok = copy_png_to_windows_clipboard(temp_png)
+                if not clip_ok:
+                    return {"success": False, "error": "Failed to access Windows clipboard."}
+                return {"success": True}
+            finally:
+                if os.path.isfile(temp_png):
+                    try:
+                        os.remove(temp_png)
+                    except Exception:
+                        pass
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def save_mermaid_image(self, code, font_size=18, is_bt=False):
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            initial_dir = os.path.dirname(self.file_path) if self.file_path else os.getcwd()
+            save_path = filedialog.asksaveasfilename(
+                parent=root,
+                title="ذخیره تصویر دیاگرام (Save Mermaid Diagram)",
+                initialdir=initial_dir,
+                initialfile="mermaid_diagram.png",
+                filetypes=[("PNG Image", "*.png"), ("All Files", "*.*")],
+                defaultextension=".png"
+            )
+            root.destroy()
+            if not save_path:
+                return {"success": False, "cancelled": True}
+
+            parent_dir = os.path.dirname(os.path.abspath(__file__))
+            if parent_dir not in sys.path:
+                sys.path.insert(0, parent_dir)
+            import md_Converter
+
+            if is_bt:
+                code = md_Converter.invert_mermaid_direction(code)
+
+            ok = md_Converter.render_mermaid_to_png(code, save_path, font_size=font_size)
+            if ok and os.path.isfile(save_path):
+                return {"success": True, "path": save_path, "filename": os.path.basename(save_path)}
+            else:
+                return {"success": False, "error": "Failed to render diagram image."}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+
+def copy_png_to_windows_clipboard(png_path):
+    """Copies a rendered PNG image to Windows clipboard in both CF_DIB and CF_PNG formats."""
+    try:
+        with PILImage.open(png_path) as im:
+            # Composite onto solid white background for messaging apps (Telegram, WhatsApp)
+            bg = PILImage.new('RGB', im.size, (255, 255, 255))
+            if im.mode == 'RGBA':
+                bg.paste(im, mask=im.split()[3])
+            else:
+                bg.paste(im)
+
+            dib_buf = io.BytesIO()
+            bg.save(dib_buf, 'BMP')
+            dib_data = dib_buf.getvalue()[14:]
+            dib_buf.close()
+
+            png_buf = io.BytesIO()
+            bg.save(png_buf, 'PNG')
+            png_data = png_buf.getvalue()
+            png_buf.close()
+
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalLock.restype = wintypes.LPVOID
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.SetClipboardData.restype = wintypes.HANDLE
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.CloseClipboard.restype = wintypes.BOOL
+        user32.RegisterClipboardFormatW.restype = wintypes.UINT
+        user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+
+        GMEM_MOVEABLE = 0x0002
+        CF_DIB = 8
+        CF_PNG = user32.RegisterClipboardFormatW('PNG')
+
+        if not user32.OpenClipboard(None):
+            return False
+        user32.EmptyClipboard()
+
+        # Set CF_DIB
+        h_dib = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib_data))
+        if h_dib:
+            ptr = kernel32.GlobalLock(h_dib)
+            if ptr:
+                ctypes.memmove(ptr, dib_data, len(dib_data))
+                kernel32.GlobalUnlock(h_dib)
+                user32.SetClipboardData(CF_DIB, h_dib)
+
+        # Set CF_PNG
+        if CF_PNG:
+            h_png = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(png_data))
+            if h_png:
+                ptr = kernel32.GlobalLock(h_png)
+                if ptr:
+                    ctypes.memmove(ptr, png_data, len(png_data))
+                    kernel32.GlobalUnlock(h_png)
+                    user32.SetClipboardData(CF_PNG, h_png)
+
+        user32.CloseClipboard()
+        return True
+    except Exception as e:
+        print(f"[editor_gui] Clipboard copy error: {e}")
+        return False
 
 
 def open_editor(file_path=None):
@@ -2804,6 +4383,8 @@ def open_editor(file_path=None):
     }
     payload_json = json.dumps(initial_payload)
 
+    has_mermaid = bool(re.search(r'```mermaid\b', content))
+
     # Embed marked.min.js for 100% offline isolation
     marked_path = os.path.join(base_dir, "marked.min.js")
     marked_code = ""
@@ -2814,11 +4395,68 @@ def open_editor(file_path=None):
         except Exception:
             pass
 
+    # Embed KaTeX JS & CSS for 100% offline LaTeX math rendering
+    katex_js_path = os.path.join(base_dir, "katex.min.js")
+    katex_js_code = ""
+    if os.path.exists(katex_js_path):
+        try:
+            with open(katex_js_path, "r", encoding="utf-8") as f:
+                katex_js_code = f.read()
+        except Exception:
+            pass
+
+    katex_css_path = os.path.join(base_dir, "katex.min.css")
+    katex_css_code = ""
+    if os.path.exists(katex_css_path):
+        try:
+            fonts_url = ("file:///" + os.path.join(base_dir, "fonts").replace("\\", "/") + "/").replace(" ", "%20")
+            with open(katex_css_path, "r", encoding="utf-8") as f:
+                katex_css_code = f.read().replace("url(fonts/", f"url({fonts_url}")
+        except Exception:
+            pass
+
+    # Embed mermaid.min.js immediately only if document contains Mermaid blocks
+    mermaid_code = ""
+    if has_mermaid:
+        mermaid_path = os.path.join(base_dir, "mermaid.min.js")
+        if os.path.exists(mermaid_path):
+            try:
+                with open(mermaid_path, "r", encoding="utf-8") as f:
+                    mermaid_code = f.read()
+            except Exception:
+                pass
+
     final_html = EDITOR_HTML
+    if katex_css_code:
+        final_html = final_html.replace(
+            '<!-- KATEX_CSS_PLACEHOLDER -->',
+            f'<style>\n{katex_css_code}\n</style>'
+        )
+    else:
+        final_html = final_html.replace('<!-- KATEX_CSS_PLACEHOLDER -->', '')
+
+    if katex_js_code:
+        final_html = final_html.replace(
+            '<!-- KATEX_JS_PLACEHOLDER -->',
+            f'<script>\n{katex_js_code}\n</script>'
+        )
+    else:
+        final_html = final_html.replace('<!-- KATEX_JS_PLACEHOLDER -->', '')
+
     if marked_code:
         final_html = final_html.replace(
             '<script src="marked.min.js"></script>',
             f'<script>\n{marked_code}\n</script>'
+        )
+    if mermaid_code:
+        final_html = final_html.replace(
+            '<script src="mermaid.min.js"></script>',
+            f'<script>\n{mermaid_code}\n</script>'
+        )
+    else:
+        final_html = final_html.replace(
+            '<script src="mermaid.min.js"></script>',
+            ''
         )
 
     # Inject preloaded data right into HTML head
@@ -2833,10 +4471,16 @@ def open_editor(file_path=None):
     if not os.path.exists(icon_path):
         icon_path = None
 
+    # Write self-contained HTML to a temp file to bypass WebView2 2MB NavigateToString limit
+    temp_dir = tempfile.gettempdir()
+    temp_html_path = os.path.join(temp_dir, f"md_editor_{os.getpid()}.html")
+    with open(temp_html_path, "w", encoding="utf-8") as f:
+        f.write(final_html)
+
     # Open window with on_top=False for standard z-index behavior
-    webview.create_window(
+    window = webview.create_window(
         title,
-        html=final_html,
+        url=temp_html_path,
         js_api=api,
         width=1280,
         height=850,
@@ -2844,7 +4488,17 @@ def open_editor(file_path=None):
         on_top=False,
         maximized=True
     )
+
+    def cleanup():
+        try:
+            if os.path.exists(temp_html_path):
+                os.remove(temp_html_path)
+        except Exception:
+            pass
+
+    window.events.closed += cleanup
     webview.start(icon=icon_path)
+    cleanup()
 
 
 if __name__ == '__main__':

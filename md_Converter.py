@@ -10,6 +10,7 @@ import os
 import sys
 import re
 import subprocess
+import html
 from PIL import Image as PILImage, ImageChops
 
 # Ensure console supports UTF-8 on Windows and enable Per-Monitor DPI Awareness
@@ -64,37 +65,7 @@ def is_ltr_char(ch):
 def is_rtl_text(text):
     if not text:
         return False
-        
-    # Strip markdown syntax prefixes and common neutral characters
-    clean = re.sub(r'^[#>\s*\-–\d\.\)\(\[\]\{\}\:\|\`\$]+', '', text).strip()
-    if not clean:
-        clean = text
-        
-    # First-Strong detection: find the first character with strong directionality
-    rtl_count = 0
-    ltr_count = 0
-    first_strong = None
-    
-    for ch in clean:
-        if is_rtl_char(ch):
-            rtl_count += 1
-            if first_strong is None:
-                first_strong = 'rtl'
-        elif is_ltr_char(ch):
-            ltr_count += 1
-            if first_strong is None:
-                first_strong = 'ltr'
-                
-    if first_strong == 'rtl':
-        return True
-    if first_strong == 'ltr':
-        # If first strong letter is LTR (e.g. "[NOTE] متن فارسی"), check letter ratio
-        total_letters = rtl_count + ltr_count
-        if total_letters > 0 and (rtl_count / total_letters) > 0.40:
-            return True
-        return False
-        
-    return rtl_count > 0
+    return any(is_rtl_char(ch) for ch in text)
 
 def set_run_fonts(run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=None):
     run.font.name = latin_font
@@ -110,9 +81,18 @@ def set_run_fonts(run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, i
         rFonts.set(qn('w:hAnsi'), latin_font)
         rFonts.set(qn('w:cs'), cs_font)
         rPr.append(rFonts)
-    if is_rtl:
-        if rPr.find(qn('w:rtl')) is None:
+
+    existing_rtl = rPr.find(qn('w:rtl'))
+    if is_rtl is True:
+        if existing_rtl is not None:
+            existing_rtl.attrib.pop(qn('w:val'), None)
+        else:
             rPr.append(parse_xml(r'<w:rtl %s/>' % nsdecls('w')))
+    elif is_rtl is False:
+        if existing_rtl is not None:
+            existing_rtl.set(qn('w:val'), '0')
+        else:
+            rPr.append(parse_xml(r'<w:rtl %s w:val="0"/>' % nsdecls('w')))
 
 def set_paragraph_bottom_border(pPr, color="999999", sz="6", space="2"):
     # According to ECMA-376 schema, pBdr must precede shd, tabs, bidi, spacing, ind, and jc
@@ -124,8 +104,8 @@ def set_paragraph_bottom_border(pPr, color="999999", sz="6", space="2"):
             return
     pPr.append(pBdr)
 
-def apply_rtl_if_needed(paragraph, text, align=None):
-    if is_rtl_text(text):
+def apply_rtl_if_needed(paragraph, text, align=None, line_spacing=None, force=False):
+    if force or is_rtl_text(text):
         pPr = paragraph._p.get_or_add_pPr()
         # Ensure <w:bidi/> precedes spacing, ind, and jc for ECMA-376 schema compliance
         if pPr.find(qn('w:bidi')) is None:
@@ -137,10 +117,82 @@ def apply_rtl_if_needed(paragraph, text, align=None):
                     break
             else:
                 pPr.append(bidi_elem)
-        paragraph.alignment = align if align is not None else WD_ALIGN_PARAGRAPH.RIGHT
-        paragraph.paragraph_format.line_spacing = 1.25
+                
+        # In ECMA-376 OpenXML with <w:bidi/>, right is the default leading alignment.
+        # Adding <w:jc w:val="right"/> causes Word to invert it to LEFT!
+        jc = pPr.find(qn('w:jc'))
+        target_align = align if align is not None else WD_ALIGN_PARAGRAPH.RIGHT
+        if target_align == WD_ALIGN_PARAGRAPH.CENTER:
+            if jc is not None:
+                jc.set(qn('w:val'), 'center')
+            else:
+                pPr.append(parse_xml(r'<w:jc %s w:val="center"/>' % nsdecls('w')))
+        elif target_align == WD_ALIGN_PARAGRAPH.JUSTIFY:
+            if jc is not None:
+                jc.set(qn('w:val'), 'both')
+            else:
+                pPr.append(parse_xml(r'<w:jc %s w:val="both"/>' % nsdecls('w')))
+        elif target_align == WD_ALIGN_PARAGRAPH.LEFT:
+            # In a BiDi paragraph, 'right' (trailing edge) maps to LEFT in Word
+            if jc is not None:
+                jc.set(qn('w:val'), 'right')
+            else:
+                pPr.append(parse_xml(r'<w:jc %s w:val="right"/>' % nsdecls('w')))
+        else:
+            # Right alignment (default in BiDi): remove any w:jc tag so Word aligns to RIGHT
+            if jc is not None:
+                pPr.remove(jc)
+
+        if line_spacing is not None:
+            paragraph.paragraph_format.line_spacing = line_spacing
+        elif paragraph.paragraph_format.line_spacing is None:
+            paragraph.paragraph_format.line_spacing = 1.25
         return True
     return False
+
+_cached_mml2omml_xslt = None
+
+def _get_mml2omml_xslt():
+    global _cached_mml2omml_xslt
+    if _cached_mml2omml_xslt is not None:
+        return _cached_mml2omml_xslt
+    try:
+        import lxml.etree
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        xslt_path = os.path.join(base_dir, "MML2OMML.XSL")
+        if not os.path.isfile(xslt_path):
+            candidates = [
+                r"C:\Program Files\Microsoft Office\root\Office16\MML2OMML.XSL",
+                r"C:\Program Files (x86)\Microsoft Office\root\Office16\MML2OMML.XSL",
+            ]
+            for cand in candidates:
+                if os.path.isfile(cand):
+                    xslt_path = cand
+                    break
+        if os.path.isfile(xslt_path):
+            xslt_doc = lxml.etree.parse(xslt_path)
+            _cached_mml2omml_xslt = lxml.etree.XSLT(xslt_doc)
+            return _cached_mml2omml_xslt
+    except Exception:
+        pass
+    return None
+
+def latex_to_omml(latex_code):
+    """Converts a LaTeX formula string into a Word OMML (Office Open XML Math) element."""
+    if not latex_code or not latex_code.strip():
+        return None
+    try:
+        import latex2mathml.converter
+        import lxml.etree
+        transform = _get_mml2omml_xslt()
+        if transform is None:
+            return None
+        mathml_str = latex2mathml.converter.convert(latex_code.strip())
+        mml_doc = lxml.etree.fromstring(mathml_str)
+        omml_tree = transform(mml_doc)
+        return omml_tree.getroot()
+    except Exception:
+        return None
 
 def add_formatted_text(paragraph, text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=False):
     pattern = re.compile(
@@ -151,9 +203,10 @@ def add_formatted_text(paragraph, text, base_font=DEFAULT_LATIN_FONT, cs_font=DE
         r'_.*?_|'                  # Italic underscore
         r'~~.*?~~|'                # Strikethrough
         r'`.*?`|'                  # Inline code
-        r'\$[^$]+?\$|'             # Inline math
+        r'(?<!\\)\$[^$\n]+?(?<!\\)\$|' # Inline math
         r'\[.*?\]\(.*?\)|'         # Link [text](url)
-        r'\[[^\]\(\)\n]{2,30}\])'  # Pill badge [Keyword]
+        r'\[[^\]\(\)\n]{2,30}\]|'  # Pill badge [Keyword]
+        r'\([a-zA-Z0-9_\-\./#+ ]{1,40}\))'  # Parenthesized LTR term (e.g. (DOCX), (PDF), (v1.0))
     )
     
     tokens = pattern.split(text)
@@ -162,20 +215,45 @@ def add_formatted_text(paragraph, text, base_font=DEFAULT_LATIN_FONT, cs_font=DE
             continue
             
         r = paragraph.add_run()
-        token_is_rtl = is_rtl or is_rtl_text(token)
-        set_run_fonts(r, latin_font=base_font, cs_font=cs_font, is_rtl=token_is_rtl)
-        r.font.size = base_size
         
-        # Link: [text](url)
-        if token.startswith('[') and '](' in token and token.endswith(')'):
-            m = re.match(r'\[(.*?)\]\((.*?)\)', token)
-            if m:
-                r.text = m.group(1)
-                r.font.color.rgb = RGBColor(0, 102, 204)
-                r.underline = True
+        # 1. Inline code: `code`
+        if token.startswith('`') and token.endswith('`'):
+            code_text = token[1:-1]
+            r.text = f"\u200E{code_text}\u200E" if is_rtl else code_text
+            r.font.size = Pt(base_size.pt * 0.92)
+            r.font.color.rgb = RGBColor(180, 40, 40)
+            set_run_fonts(r, latin_font='Consolas', cs_font='Consolas', is_rtl=False)
+            
+        # 2. Inline math: $x + y = z$
+        elif token.startswith('$') and token.endswith('$') and len(token) > 2:
+            math_text = token[1:-1]
+            omml = latex_to_omml(math_text)
+            if omml is not None:
+                p_elm = paragraph._p
+                if r._r in p_elm:
+                    p_elm.remove(r._r)
+                p_elm.append(omml)
             else:
-                r.text = token
-        # Automatic Pill Badges: [Keyword]
+                r.text = f"\u200E{math_text}\u200E" if is_rtl else math_text
+                r.font.size = base_size
+                r.italic = True
+                set_run_fonts(r, latin_font='Cambria Math', cs_font='Cambria Math', is_rtl=False)
+            
+        # 3. Link: [text](url)
+        elif token.startswith('[') and '](' in token and token.endswith(')'):
+            m = re.match(r'\[(.*?)\]\((.*?)\)', token)
+            link_text = m.group(1) if m else token
+            link_has_rtl = any(is_rtl_char(c) for c in link_text)
+            link_has_ltr = any(is_ltr_char(c) for c in link_text)
+            link_is_rtl = True if link_has_rtl else (False if link_has_ltr else is_rtl)
+            
+            r.text = f"\u200E{link_text}\u200E" if (is_rtl and not link_is_rtl) else link_text
+            r.font.size = base_size
+            r.font.color.rgb = RGBColor(0, 102, 204)
+            r.underline = True
+            set_run_fonts(r, latin_font=base_font, cs_font=cs_font, is_rtl=link_is_rtl)
+            
+        # 4. Automatic Pill Badges: [Keyword]
         elif token.startswith('[') and token.endswith(']') and len(token) > 2:
             tag_text = token[1:-1].strip()
             lower = tag_text.lower()
@@ -195,46 +273,66 @@ def add_formatted_text(paragraph, text, base_font=DEFAULT_LATIN_FONT, cs_font=DE
                 bg_hex = "F1F5F9"
                 text_rgb = RGBColor(51, 65, 85)
                 
-            r.text = f" {tag_text} "
+            tag_has_rtl = any(is_rtl_char(c) for c in tag_text)
+            tag_has_ltr = any(is_ltr_char(c) for c in tag_text)
+            tag_is_rtl = True if tag_has_rtl else (False if tag_has_ltr else is_rtl)
+            
+            clean_display = f"\u200E{tag_text}\u200E" if (is_rtl and not tag_is_rtl) else tag_text
+            r.text = f" {clean_display} "
             r.bold = True
             r.font.size = Pt(base_size.pt * 0.88)
             r.font.color.rgb = text_rgb
+            set_run_fonts(r, latin_font=base_font, cs_font=cs_font, is_rtl=tag_is_rtl)
             rPr = r._r.get_or_add_rPr()
             rPr.append(parse_xml(r'<w:shd %s w:fill="%s"/>' % (nsdecls('w'), bg_hex)))
-        # Bold Italic
-        elif (token.startswith('***') and token.endswith('***')) or (token.startswith('___') and token.endswith('___')):
-            r.text = token[3:-3]
-            r.bold = True
-            r.italic = True
-        # Bold
-        elif (token.startswith('**') and token.endswith('**')) or (token.startswith('__') and token.endswith('__')):
-            r.text = token[2:-2]
-            r.bold = True
-        # Italic
-        elif (token.startswith('*') and token.endswith('*')) or (token.startswith('_') and token.endswith('_')):
-            r.text = token[1:-1]
-            r.italic = True
-        # Strikethrough
-        elif token.startswith('~~') and token.endswith('~~'):
-            r.text = token[2:-2]
-            r.font.strike = True
-        # Inline math: $x + y = z$
-        elif token.startswith('$') and token.endswith('$') and len(token) > 2:
-            r.text = token[1:-1]
-            r.font.name = 'Cambria Math'
-            r.italic = True
-            rPr = r._r.get_or_add_rPr()
-            rPr.append(parse_xml(r'<w:rtl %s w:val="0"/>' % nsdecls('w')))
-        # Inline code: `code`
-        elif token.startswith('`') and token.endswith('`'):
-            r.text = token[1:-1]
-            r.font.name = 'Consolas'
-            r.font.size = Pt(base_size.pt * 0.92)
-            r.font.color.rgb = RGBColor(180, 40, 40)
-            rPr = r._r.get_or_add_rPr()
-            rPr.append(parse_xml(r'<w:rtl %s w:val="0"/>' % nsdecls('w')))
+            
+        # 5. Parenthesized LTR term: (DOCX), (PDF), (v1.0), etc.
+        elif token.startswith('(') and token.endswith(')') and any(is_ltr_char(c) for c in token):
+            term = token[1:-1]
+            r.text = f"\u200E({term})\u200E" if is_rtl else token
+            r.font.size = base_size
+            set_run_fonts(r, latin_font=base_font, cs_font=cs_font, is_rtl=False)
+            
+        # 6. Formatted or regular text
         else:
-            r.text = token
+            is_bold = False
+            is_italic = False
+            is_strike = False
+            
+            if (token.startswith('***') and token.endswith('***')) or (token.startswith('___') and token.endswith('___')):
+                raw_text = token[3:-3]
+                is_bold = True
+                is_italic = True
+            elif (token.startswith('**') and token.endswith('**')) or (token.startswith('__') and token.endswith('__')):
+                raw_text = token[2:-2]
+                is_bold = True
+            elif (token.startswith('*') and token.endswith('*')) or (token.startswith('_') and token.endswith('_')):
+                raw_text = token[1:-1]
+                is_italic = True
+            elif token.startswith('~~') and token.endswith('~~'):
+                raw_text = token[2:-2]
+                is_strike = True
+            else:
+                raw_text = token
+                
+            has_rtl = any(is_rtl_char(c) for c in raw_text)
+            has_ltr = any(is_ltr_char(c) for c in raw_text)
+            token_is_rtl = True if has_rtl else (False if has_ltr else is_rtl)
+            
+            if is_rtl and not token_is_rtl and (is_bold or is_italic or '/' in raw_text or '@' in raw_text or ':' in raw_text):
+                r.text = f"\u200E{raw_text}\u200E"
+            else:
+                r.text = raw_text
+                
+            r.font.size = base_size
+            if is_bold:
+                r.bold = True
+            if is_italic:
+                r.italic = True
+            if is_strike:
+                r.font.strike = True
+                
+            set_run_fonts(r, latin_font=base_font, cs_font=cs_font, is_rtl=token_is_rtl)
 
 def parse_table_alignments(sep_line, is_rtl=False):
     parts = [c.strip() for c in sep_line.strip('|').split('|')]
@@ -245,17 +343,21 @@ def parse_table_alignments(sep_line, is_rtl=False):
         if has_left and has_right:
             aligns.append(WD_ALIGN_PARAGRAPH.CENTER)
         elif has_right:
-            aligns.append(WD_ALIGN_PARAGRAPH.LEFT if is_rtl else WD_ALIGN_PARAGRAPH.RIGHT)
+            aligns.append(WD_ALIGN_PARAGRAPH.RIGHT)
         elif has_left:
-            aligns.append(WD_ALIGN_PARAGRAPH.RIGHT if is_rtl else WD_ALIGN_PARAGRAPH.LEFT)
+            aligns.append(WD_ALIGN_PARAGRAPH.LEFT)
         else:
             aligns.append(None)
     return aligns
 
-def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
+def parse_markdown_to_docx(md_content, output_docx_path, target="mobile", theme="graphic", mermaid_font_size=18):
     doc = docx.Document()
     base_dir = os.path.dirname(os.path.abspath(output_docx_path))
     doc_is_rtl = is_rtl_text(md_content[:2500])
+    
+    is_formal = str(theme).lower() in ("classic", "formal", "word")
+    latin_font = "Times New Roman" if is_formal else DEFAULT_LATIN_FONT
+    cs_font = "B Nazanin" if is_formal else DEFAULT_CS_FONT
     
     # Configure page dimensions and margins based on target preset
     if target == "mobile":
@@ -281,12 +383,17 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
             rPr = normal_style._element.get_or_add_rPr()
             rFonts = rPr.find(qn('w:rFonts'))
             if rFonts is None:
-                rFonts = parse_xml(r'<w:rFonts %s w:ascii="%s" w:hAnsi="%s" w:cs="%s"/>' % (nsdecls('w'), DEFAULT_LATIN_FONT, DEFAULT_LATIN_FONT, DEFAULT_CS_FONT))
+                rFonts = parse_xml(r'<w:rFonts %s w:ascii="%s" w:hAnsi="%s" w:cs="%s"/>' % (nsdecls('w'), latin_font, latin_font, cs_font))
                 rPr.append(rFonts)
             else:
-                rFonts.set(qn('w:cs'), DEFAULT_CS_FONT)
+                rFonts.set(qn('w:ascii'), latin_font)
+                rFonts.set(qn('w:hAnsi'), latin_font)
+                rFonts.set(qn('w:cs'), cs_font)
             if rPr.find(qn('w:rtl')) is None:
                 rPr.append(parse_xml(r'<w:rtl %s/>' % nsdecls('w')))
+            pPr = normal_style._element.get_or_add_pPr()
+            if pPr.find(qn('w:bidi')) is None:
+                pPr.append(parse_xml(r'<w:bidi %s/>' % nsdecls('w')))
         except Exception:
             pass
 
@@ -311,7 +418,10 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
         # Footer with page number
         footer = section.footer
         f_p = footer.paragraphs[0]
-        f_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT if doc_is_rtl else WD_ALIGN_PARAGRAPH.LEFT
+        if doc_is_rtl:
+            apply_rtl_if_needed(f_p, "شماره", align=WD_ALIGN_PARAGRAPH.RIGHT, force=True)
+        else:
+            f_p.alignment = WD_ALIGN_PARAGRAPH.LEFT
         f_run = f_p.add_run()
         fld1 = parse_xml(r'<w:fldSimple %s w:instr="PAGE"/>' % nsdecls('w'))
         fld2 = parse_xml(r'<w:fldSimple %s w:instr="NUMPAGES"/>' % nsdecls('w'))
@@ -320,7 +430,7 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
         f_run2 = f_p.add_run()
         f_run2._r.append(fld2)
         for r in f_p.runs:
-            set_run_fonts(r, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=doc_is_rtl)
+            set_run_fonts(r, latin_font=latin_font, cs_font=cs_font, is_rtl=doc_is_rtl)
             r.font.size = Pt(9)
             r.font.color.rgb = RGBColor(128, 128, 128)
             
@@ -347,7 +457,7 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                 
                 if is_mermaid:
                     temp_png = os.path.join(base_dir, f"_temp_m_{i}.png")
-                    png_success = render_mermaid_to_png(code_text, temp_png)
+                    png_success = render_mermaid_to_png(code_text, temp_png, font_size=mermaid_font_size)
                     if png_success and os.path.isfile(temp_png):
                         try:
                             tbl = doc.add_table(rows=1, cols=1)
@@ -374,7 +484,10 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                             
                             with PILImage.open(temp_png) as im:
                                 w_px, _ = im.size
-                            max_img_w = min(usable_w - 0.6, (w_px / 96.0) * 2.54)
+                                dpi = im.info.get('dpi', (96, 96))[0]
+                                if not isinstance(dpi, (int, float)) or dpi <= 0:
+                                    dpi = 96.0
+                            max_img_w = min(usable_w - 0.6, (w_px / float(dpi)) * 2.54)
                             max_img_w = max(min(max_img_w, usable_w - 0.6), 5.0)
                             
                             r_img = cp.add_run()
@@ -389,7 +502,7 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                             r_cap.font.size = Pt(8.5)
                             r_cap.font.color.rgb = RGBColor(100, 116, 139)
                             r_cap.italic = True
-                            set_run_fonts(r_cap, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
+                            set_run_fonts(r_cap, latin_font=latin_font, cs_font=cs_font)
                         finally:
                             if os.path.isfile(temp_png):
                                 try:
@@ -402,14 +515,17 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                         cell = tbl.cell(0, 0)
                         cell.width = Cm(usable_w)
                         tcPr = cell._tc.get_or_add_tcPr()
-                        shd = parse_xml(r'<w:shd %s w:fill="F0F9FF"/>' % nsdecls('w'))
+                        shd_bg = "F8FAFC" if is_formal else "F0F9FF"
+                        bdr_color = "475569" if is_formal else "BAE6FD"
+                        accent_color = "334155" if is_formal else "0284C7"
+                        shd = parse_xml(r'<w:shd %s w:fill="%s"/>' % (nsdecls('w'), shd_bg))
                         tcBorders = parse_xml(
                             r'<w:tcBorders %s>'
-                            r'  <w:top w:val="single" w:sz="4" w:space="0" w:color="BAE6FD"/>'
-                            r'  <w:left w:val="single" w:sz="16" w:space="0" w:color="0284C7"/>'
-                            r'  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="BAE6FD"/>'
-                            r'  <w:right w:val="single" w:sz="4" w:space="0" w:color="BAE6FD"/>'
-                            r'</w:tcBorders>' % nsdecls('w')
+                            r'  <w:top w:val="single" w:sz="4" w:space="0" w:color="%s"/>'
+                            r'  <w:left w:val="single" w:sz="16" w:space="0" w:color="%s"/>'
+                            r'  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="%s"/>'
+                            r'  <w:right w:val="single" w:sz="4" w:space="0" w:color="%s"/>'
+                            r'</w:tcBorders>' % (nsdecls('w'), bdr_color, accent_color, bdr_color, bdr_color)
                         )
                         tcPr.append(shd)
                         tcPr.append(tcBorders)
@@ -421,14 +537,33 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                         
                         head_text = "[دیاگرام فرآیند]" if doc_is_rtl else "[Mermaid Diagram]"
                         r_head = cp.add_run(head_text + "\n")
-                        set_run_fonts(r_head, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
+                        set_run_fonts(r_head, latin_font=latin_font, cs_font=cs_font)
                         r_head.bold = True
                         r_head.font.size = Pt(9.5)
-                        r_head.font.color.rgb = RGBColor(2, 132, 199)
+                        r_head.font.color.rgb = RGBColor(51, 65, 85) if is_formal else RGBColor(2, 132, 199)
                         
                         r_c = cp.add_run(code_text)
-                        r_c.font.name = "Consolas"
                         r_c.font.size = Pt(9.0)
+                        set_run_fonts(r_c, latin_font="Consolas", cs_font="Consolas", is_rtl=False)
+                elif code_block_lang in ('math', 'latex', 'katex'):
+                    omml = latex_to_omml(code_text.strip())
+                    p = doc.add_paragraph()
+                    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p.paragraph_format.space_before = Pt(8)
+                    p.paragraph_format.space_after = Pt(8)
+                    if omml is not None:
+                        try:
+                            import lxml.etree
+                            omath_para = lxml.etree.Element('{http://schemas.openxmlformats.org/officeDocument/2006/math}oMathPara')
+                            omath_para.append(omml)
+                            p._p.append(omath_para)
+                        except Exception:
+                            p._p.append(omml)
+                    else:
+                        r_math = p.add_run(code_text.strip())
+                        r_math.font.size = Pt(11)
+                        r_math.italic = True
+                        set_run_fonts(r_math, latin_font='Cambria Math', cs_font='Cambria Math', is_rtl=False)
                 else:
                     tbl = doc.add_table(rows=1, cols=1)
                     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -448,14 +583,15 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                     tcPr.append(tcBorders)
                     
                     cp = cell.paragraphs[0]
+                    cp.alignment = WD_ALIGN_PARAGRAPH.LEFT
                     cp.paragraph_format.space_before = Pt(4)
                     cp.paragraph_format.space_after = Pt(4)
                     cp.paragraph_format.line_spacing = 1.15
                     
                     r_c = cp.add_run(code_text)
-                    r_c.font.name = "Consolas"
                     r_c.font.size = Pt(9.0)
                     r_c.font.color.rgb = RGBColor(248, 250, 252)
+                    set_run_fonts(r_c, latin_font="Consolas", cs_font="Consolas", is_rtl=False)
             else:
                 in_code_block = True
                 code_block_lang = stripped[3:].strip().lower()
@@ -482,6 +618,56 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                 i += 1
             continue
             
+        # Block math: $$ ... $$
+        if stripped.startswith('$$'):
+            math_lines = []
+            if stripped == '$$':
+                i += 1
+                while i < n and lines[i].strip() != '$$':
+                    math_lines.append(lines[i])
+                    i += 1
+                if i < n and lines[i].strip() == '$$':
+                    i += 1
+                block_latex = "\n".join(math_lines).strip()
+            elif stripped.endswith('$$') and len(stripped) > 4:
+                block_latex = stripped[2:-2].strip()
+                i += 1
+            else:
+                rest = stripped[2:].strip()
+                if rest:
+                    math_lines.append(rest)
+                i += 1
+                while i < n and not lines[i].strip().endswith('$$'):
+                    math_lines.append(lines[i])
+                    i += 1
+                if i < n:
+                    last_line = lines[i].strip()
+                    end_rest = last_line[:-2].strip()
+                    if end_rest:
+                        math_lines.append(end_rest)
+                    i += 1
+                block_latex = "\n".join(math_lines).strip()
+
+            p = doc.add_paragraph()
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p.paragraph_format.space_before = Pt(8)
+            p.paragraph_format.space_after = Pt(8)
+            omml = latex_to_omml(block_latex)
+            if omml is not None:
+                try:
+                    import lxml.etree
+                    omath_para = lxml.etree.Element('{http://schemas.openxmlformats.org/officeDocument/2006/math}oMathPara')
+                    omath_para.append(omml)
+                    p._p.append(omath_para)
+                except Exception:
+                    p._p.append(omml)
+            else:
+                r_math = p.add_run(block_latex)
+                r_math.font.size = Pt(11)
+                r_math.italic = True
+                set_run_fonts(r_math, latin_font='Cambria Math', cs_font='Cambria Math', is_rtl=False)
+            continue
+
         # 2. Horizontal Rule
         if re.match(r'^(?:---|\*\*\*|___)\s*$', stripped):
             p = doc.add_paragraph()
@@ -529,7 +715,7 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                     p_cap.paragraph_format.space_before = Pt(2)
                     p_cap.paragraph_format.space_after = Pt(6)
                     r_cap = p_cap.add_run(alt_text)
-                    set_run_fonts(r_cap, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT)
+                    set_run_fonts(r_cap, latin_font=latin_font, cs_font=cs_font)
                     r_cap.italic = True
                     r_cap.font.size = Pt(9.5)
                     r_cap.font.color.rgb = RGBColor(120, 120, 120)
@@ -550,70 +736,31 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
             level = len(heading_match.group(1))
             heading_text = heading_match.group(2).strip()
             
-            if level == 1 and is_first_h1:
-                is_first_h1 = False
-                is_h1_rtl = is_rtl_text(heading_text)
-                tbl = doc.add_table(rows=1, cols=1)
-                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-                if is_h1_rtl:
-                    tbl._tbl.tblPr.append(OxmlElement('w:bidiVisual'))
-                cell = tbl.cell(0, 0)
-                cell.width = Cm(usable_w)
-                tcPr = cell._tc.get_or_add_tcPr()
-                shd = parse_xml(r'<w:shd %s w:fill="0F172A"/>' % nsdecls('w'))
-                tcBorders = parse_xml(
-                    r'<w:tcBorders %s>'
-                    r'  <w:top w:val="single" w:sz="6" w:space="0" w:color="1E293B"/>'
-                    r'  <w:left w:val="single" w:sz="6" w:space="0" w:color="1E293B"/>'
-                    r'  <w:bottom w:val="single" w:sz="6" w:space="0" w:color="1E293B"/>'
-                    r'  <w:right w:val="single" w:sz="6" w:space="0" w:color="1E293B"/>'
-                    r'</w:tcBorders>' % nsdecls('w')
-                )
-                tcPr.append(shd)
-                tcPr.append(tcBorders)
-                
-                cp = cell.paragraphs[0]
-                cp.paragraph_format.space_before = Pt(6)
-                cp.paragraph_format.space_after = Pt(6)
-                cp.paragraph_format.line_spacing = 1.3
-                apply_rtl_if_needed(cp, heading_text, align=WD_ALIGN_PARAGRAPH.RIGHT if is_h1_rtl else WD_ALIGN_PARAGRAPH.LEFT)
-                
-                badge_text = "سند اجرایی و فنی" if is_h1_rtl else "EXECUTIVE TECHNICAL REPORT"
-                r_badge = cp.add_run(f"■  {badge_text}\n")
-                r_badge.bold = True
-                r_badge.font.size = Pt(8.5)
-                r_badge.font.color.rgb = RGBColor(147, 197, 253)
-                set_run_fonts(r_badge, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=is_h1_rtl)
-                
-                r_title = cp.add_run(heading_text)
-                r_title.bold = True
-                r_title.font.size = Pt(15.5)
-                r_title.font.color.rgb = RGBColor(255, 255, 255)
-                set_run_fonts(r_title, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=is_h1_rtl)
-                
-                i += 1
-                continue
-            
             p = doc.add_paragraph()
             p.paragraph_format.keep_with_next = True
-            is_rtl = is_rtl_text(heading_text)
+            is_rtl = is_rtl_text(heading_text) or doc_is_rtl
             
-            sizes = {1: Pt(16), 2: Pt(13), 3: Pt(11.5), 4: Pt(11), 5: Pt(10.5), 6: Pt(10)}
-            spaces_before = {1: Pt(16), 2: Pt(13), 3: Pt(10), 4: Pt(8), 5: Pt(6), 6: Pt(6)}
-            spaces_after = {1: Pt(6), 2: Pt(4), 3: Pt(3), 4: Pt(2), 5: Pt(2), 6: Pt(2)}
+            sizes = {1: Pt(18), 2: Pt(13.5), 3: Pt(12), 4: Pt(11), 5: Pt(10.5), 6: Pt(10)}
+            spaces_before = {1: Pt(4) if is_first_h1 else Pt(18), 2: Pt(13), 3: Pt(10), 4: Pt(8), 5: Pt(6), 6: Pt(6)}
+            spaces_after = {1: Pt(8), 2: Pt(4), 3: Pt(3), 4: Pt(2), 5: Pt(2), 6: Pt(2)}
             
             p.paragraph_format.space_before = spaces_before.get(level, Pt(8))
             p.paragraph_format.space_after = spaces_after.get(level, Pt(3))
             
-            if level <= 2:
-                set_paragraph_bottom_border(p._p.get_or_add_pPr(), color="999999", sz="6", space="2")
+            h1_border = "334155" if is_formal else "2563EB"
+            h2_border = "64748B" if is_formal else "94A3B8"
+            if level == 1:
+                set_paragraph_bottom_border(p._p.get_or_add_pPr(), color=h1_border, sz="12", space="4")
+                is_first_h1 = False
+            elif level == 2:
+                set_paragraph_bottom_border(p._p.get_or_add_pPr(), color=h2_border, sz="6", space="2")
                 
             if is_rtl:
-                apply_rtl_if_needed(p, heading_text, align=WD_ALIGN_PARAGRAPH.RIGHT)
+                apply_rtl_if_needed(p, heading_text, align=WD_ALIGN_PARAGRAPH.RIGHT, force=doc_is_rtl)
             else:
                 p.alignment = WD_ALIGN_PARAGRAPH.LEFT
                 
-            add_formatted_text(p, heading_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=sizes.get(level, Pt(11)), is_rtl=is_rtl)
+            add_formatted_text(p, heading_text, base_font=latin_font, cs_font=cs_font, base_size=sizes.get(level, Pt(11)), is_rtl=is_rtl)
             for r in p.runs:
                 r.bold = True
                 
@@ -628,7 +775,7 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                 i += 1
                 
             first_line = bq_lines[0].strip() if bq_lines else ""
-            callout_match = re.match(r'^\[!(NOTE|INFO|WARNING|CAUTION|DANGER|TIP)\]\s*(.*)$', first_line, re.IGNORECASE)
+            callout_match = re.match(r'^\[!(NOTE|INFO|WARNING|CAUTION|DANGER|TIP|IMPORTANT)\]\s*(.*)$', first_line, re.IGNORECASE)
             
             if callout_match:
                 ctype = callout_match.group(1).upper()
@@ -642,11 +789,20 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                     'CAUTION': {'bg': 'FEF2F2', 'bdr': 'DC2626', 'title_en': 'CAUTION', 'title_fa': 'احتیاط', 'rgb': RGBColor(220, 38, 38)},
                     'DANGER': {'bg': 'FEF2F2', 'bdr': 'DC2626', 'title_en': 'DANGER', 'title_fa': 'خطر', 'rgb': RGBColor(220, 38, 38)},
                     'TIP': {'bg': 'F0FDF4', 'bdr': '16A34A', 'title_en': 'TIP', 'title_fa': 'نکته کاربردی', 'rgb': RGBColor(22, 163, 74)},
+                    'IMPORTANT': {'bg': 'F5F3FF', 'bdr': '7C3AED', 'title_en': 'IMPORTANT', 'title_fa': 'مهم', 'rgb': RGBColor(124, 58, 237)},
                 }
                 cfg = callout_styles.get(ctype, callout_styles['NOTE'])
+                if is_formal:
+                    cfg = {
+                        'bg': 'F9FAFB',
+                        'bdr': '374151',
+                        'title_en': cfg['title_en'],
+                        'title_fa': cfg['title_fa'],
+                        'rgb': RGBColor(55, 65, 81)
+                    }
                 
                 full_body = " ".join(body_lines)
-                is_callout_rtl = is_rtl_text(full_body) if full_body else doc_is_rtl
+                is_callout_rtl = is_rtl_text(full_body) or doc_is_rtl
                 
                 tbl = doc.add_table(rows=1, cols=1)
                 tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -682,19 +838,19 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                 cp.paragraph_format.space_before = Pt(4)
                 cp.paragraph_format.space_after = Pt(3)
                 cp.paragraph_format.line_spacing = 1.2
-                apply_rtl_if_needed(cp, full_body, align=WD_ALIGN_PARAGRAPH.JUSTIFY if is_callout_rtl else None)
+                apply_rtl_if_needed(cp, full_body, align=WD_ALIGN_PARAGRAPH.RIGHT if is_callout_rtl else None, force=is_callout_rtl)
                 
                 title_lbl = cfg['title_fa'] if is_callout_rtl else cfg['title_en']
                 r_title = cp.add_run(f"■  {title_lbl}\n")
                 r_title.bold = True
                 r_title.font.size = Pt(9.5)
                 r_title.font.color.rgb = cfg['rgb']
-                set_run_fonts(r_title, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=is_callout_rtl)
+                set_run_fonts(r_title, latin_font=latin_font, cs_font=cs_font, is_rtl=is_callout_rtl)
                 
-                add_formatted_text(cp, full_body, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(10.5), is_rtl=is_callout_rtl)
+                add_formatted_text(cp, full_body, base_font=latin_font, cs_font=cs_font, base_size=Pt(10.5), is_rtl=is_callout_rtl)
             else:
                 bq_text = " ".join(bq_lines)
-                is_bq_rtl = is_rtl_text(bq_text)
+                is_bq_rtl = is_rtl_text(bq_text) or doc_is_rtl
                 
                 tbl = doc.add_table(rows=1, cols=1)
                 tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -705,7 +861,7 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                 tcPr = cell._tc.get_or_add_tcPr()
                 shd = parse_xml(r'<w:shd %s w:fill="F8FAFC"/>' % nsdecls('w'))
                 
-                bdr_color = "0284C7"
+                bdr_color = "475569" if is_formal else "0284C7"
                 if is_bq_rtl:
                     tcBorders = parse_xml(
                         r'<w:tcBorders %s>'
@@ -731,8 +887,8 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                 p.paragraph_format.space_before = Pt(3)
                 p.paragraph_format.space_after = Pt(3)
                 p.paragraph_format.line_spacing = 1.2
-                apply_rtl_if_needed(p, bq_text, align=WD_ALIGN_PARAGRAPH.JUSTIFY if is_bq_rtl else None)
-                add_formatted_text(p, bq_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(10.5), is_rtl=is_bq_rtl)
+                apply_rtl_if_needed(p, bq_text, align=WD_ALIGN_PARAGRAPH.RIGHT if is_bq_rtl else None, force=is_bq_rtl)
+                add_formatted_text(p, bq_text, base_font=latin_font, cs_font=cs_font, base_size=Pt(10.5), is_rtl=is_bq_rtl)
                 for r in p.runs:
                     r.italic = True
             continue
@@ -777,9 +933,9 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                             cell.width = col_width
                             
                             tcPr = cell._tc.get_or_add_tcPr()
-                            shd_color = "0F172A" if is_header else ("F8FAFC" if r_idx % 2 == 1 else "FFFFFF")
+                            shd_color = ("374151" if is_formal else "0F172A") if is_header else ("F3F4F6" if (r_idx % 2 == 1 and is_formal) else ("F8FAFC" if r_idx % 2 == 1 else "FFFFFF"))
                             shd = parse_xml(r'<w:shd %s w:fill="%s"/>' % (nsdecls('w'), shd_color))
-                            bdr_color = "334155" if is_header else "E2E8F0"
+                            bdr_color = ("4B5563" if is_formal else "334155") if is_header else ("9CA3AF" if is_formal else "E2E8F0")
                             tcBorders = parse_xml(
                                 r'<w:tcBorders %s>'
                                 r'  <w:top w:val="single" w:sz="4" w:space="0" w:color="%s"/>'
@@ -798,20 +954,20 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
                             is_cell_rtl = is_rtl_text(val) if val else has_table_rtl
                             
                             if is_header:
-                                cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                            elif c_idx < len(col_aligns) and col_aligns[c_idx] == WD_ALIGN_PARAGRAPH.CENTER:
-                                cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                            elif is_cell_rtl:
-                                cp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                                cell_align = WD_ALIGN_PARAGRAPH.CENTER
                             elif c_idx < len(col_aligns) and col_aligns[c_idx] is not None:
-                                cp.alignment = col_aligns[c_idx]
+                                cell_align = col_aligns[c_idx]
+                            elif has_table_rtl or is_cell_rtl:
+                                cell_align = WD_ALIGN_PARAGRAPH.RIGHT
                             else:
-                                cp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                                cell_align = WD_ALIGN_PARAGRAPH.LEFT
                                 
-                            if is_cell_rtl:
-                                apply_rtl_if_needed(cp, val if val else "متن", align=cp.alignment)
+                            if has_table_rtl or is_cell_rtl:
+                                apply_rtl_if_needed(cp, val if is_cell_rtl else "متن", align=cell_align, line_spacing=1.15, force=has_table_rtl)
+                            else:
+                                cp.alignment = cell_align
                                 
-                            add_formatted_text(cp, val, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(9.5 if is_header else 10), is_rtl=is_cell_rtl)
+                            add_formatted_text(cp, val, base_font=latin_font, cs_font=cs_font, base_size=Pt(9.5 if is_header else 10), is_rtl=is_cell_rtl)
                             if is_header:
                                 for r in cp.runs:
                                     r.bold = True
@@ -827,10 +983,10 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
             item_text = task_match.group(3).strip()
             
             p = doc.add_paragraph()
-            is_rtl = is_rtl_text(item_text)
+            is_rtl = is_rtl_text(item_text) or doc_is_rtl
             if is_rtl:
                 p.paragraph_format.right_indent = Cm(0.7 + 0.5 * indent_level)
-                apply_rtl_if_needed(p, item_text, align=WD_ALIGN_PARAGRAPH.RIGHT)
+                apply_rtl_if_needed(p, item_text, align=WD_ALIGN_PARAGRAPH.RIGHT, force=doc_is_rtl)
             else:
                 p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
                 p.alignment = WD_ALIGN_PARAGRAPH.LEFT
@@ -841,10 +997,10 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
             
             box_run = p.add_run("☑  " if checked else "☐  ")
             box_run.bold = True
-            set_run_fonts(box_run, latin_font="Arial", cs_font=DEFAULT_CS_FONT, is_rtl=is_rtl)
+            set_run_fonts(box_run, latin_font="Arial", cs_font=cs_font, is_rtl=is_rtl)
             box_run.font.size = Pt(11)
             
-            add_formatted_text(p, item_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
+            add_formatted_text(p, item_text, base_font=latin_font, cs_font=cs_font, base_size=Pt(11), is_rtl=is_rtl)
             i += 1
             continue
 
@@ -856,10 +1012,10 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
             item_text = list_match.group(2).strip()
             
             p = doc.add_paragraph()
-            is_rtl = is_rtl_text(item_text)
+            is_rtl = is_rtl_text(item_text) or doc_is_rtl
             if is_rtl:
                 p.paragraph_format.right_indent = Cm(0.7 + 0.5 * indent_level)
-                apply_rtl_if_needed(p, item_text, align=WD_ALIGN_PARAGRAPH.RIGHT)
+                apply_rtl_if_needed(p, item_text, align=WD_ALIGN_PARAGRAPH.RIGHT, force=doc_is_rtl)
             else:
                 p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
                 p.alignment = WD_ALIGN_PARAGRAPH.LEFT
@@ -870,10 +1026,10 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
             
             bullet_run = p.add_run("•  ")
             bullet_run.bold = True
-            set_run_fonts(bullet_run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=is_rtl)
+            set_run_fonts(bullet_run, latin_font=latin_font, cs_font=cs_font, is_rtl=is_rtl)
             bullet_run.font.size = Pt(11)
             
-            add_formatted_text(p, item_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
+            add_formatted_text(p, item_text, base_font=latin_font, cs_font=cs_font, base_size=Pt(11), is_rtl=is_rtl)
             i += 1
             continue
             
@@ -886,10 +1042,10 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
             item_text = num_match.group(3).strip()
             
             p = doc.add_paragraph()
-            is_rtl = is_rtl_text(item_text)
+            is_rtl = is_rtl_text(item_text) or doc_is_rtl
             if is_rtl:
                 p.paragraph_format.right_indent = Cm(0.7 + 0.5 * indent_level)
-                apply_rtl_if_needed(p, item_text, align=WD_ALIGN_PARAGRAPH.RIGHT)
+                apply_rtl_if_needed(p, item_text, align=WD_ALIGN_PARAGRAPH.RIGHT, force=doc_is_rtl)
             else:
                 p.paragraph_format.left_indent = Cm(0.7 + 0.5 * indent_level)
                 p.alignment = WD_ALIGN_PARAGRAPH.LEFT
@@ -898,12 +1054,12 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
             p.paragraph_format.space_after = Pt(3)
             p.paragraph_format.line_spacing = 1.2
             
-            num_run = p.add_run(f"{num_str} ")
+            num_run = p.add_run(f"\u200E{num_str}\u200E " if is_rtl else f"{num_str} ")
             num_run.bold = True
-            set_run_fonts(num_run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=is_rtl)
+            set_run_fonts(num_run, latin_font=latin_font, cs_font=cs_font, is_rtl=is_rtl)
             num_run.font.size = Pt(11)
             
-            add_formatted_text(p, item_text, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
+            add_formatted_text(p, item_text, base_font=latin_font, cs_font=cs_font, base_size=Pt(11), is_rtl=is_rtl)
             i += 1
             continue
             
@@ -912,13 +1068,13 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile"):
         p.paragraph_format.space_before = Pt(0)
         p.paragraph_format.space_after = Pt(5)
         p.paragraph_format.line_spacing = 1.2
-        is_rtl = is_rtl_text(stripped)
+        is_rtl = is_rtl_text(stripped) or doc_is_rtl
         if is_rtl:
-            apply_rtl_if_needed(p, stripped, align=WD_ALIGN_PARAGRAPH.JUSTIFY)
+            apply_rtl_if_needed(p, stripped, align=WD_ALIGN_PARAGRAPH.RIGHT, force=doc_is_rtl)
         else:
-            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
             
-        add_formatted_text(p, stripped, base_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, base_size=Pt(11), is_rtl=is_rtl)
+        add_formatted_text(p, stripped, base_font=latin_font, cs_font=cs_font, base_size=Pt(11), is_rtl=is_rtl)
         i += 1
 
     doc.save(output_docx_path)
@@ -1000,7 +1156,7 @@ def find_headless_browser():
             
     return None
 
-def render_mermaid_to_png(diagram_code, output_png_path):
+def render_mermaid_to_png(diagram_code, output_png_path, font_size=18):
     """
     Renders a Mermaid diagram to a clean, cropped PNG using headless Chromium.
     Returns True if rendering succeeded, False otherwise.
@@ -1018,12 +1174,14 @@ def render_mermaid_to_png(diagram_code, output_png_path):
     abs_png = os.path.abspath(output_png_path)
     temp_html = abs_png + ".m_temp.html"
     raw_screenshot = abs_png + ".raw.png"
+    scale_factor = 3.0
     
     html_content = f"""<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
 <style>
+  @import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700&display=swap');
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0;
@@ -1041,6 +1199,27 @@ def render_mermaid_to_png(diagram_code, output_png_path):
     max-width: none !important;
     font-family: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif !important;
   }}
+  .mermaid .node text,
+  .mermaid .node foreignObject div,
+  .mermaid .label text,
+  .mermaid .label foreignObject div {{
+    font-family: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif !important;
+    font-size: {font_size}px !important;
+    line-height: 1.5 !important;
+    color: #0f172a !important;
+    font-weight: 600 !important;
+  }}
+  .mermaid text {{
+    font-family: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif !important;
+    fill: #0f172a !important;
+  }}
+  .mermaid .edgeLabel text,
+  .mermaid .edgeLabel foreignObject div {{
+    font-family: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif !important;
+    font-size: {max(10, int(font_size * 0.85))}px !important;
+    color: #334155 !important;
+    font-weight: 500 !important;
+  }}
 </style>
 <script src="{script_src}"></script>
 <script>
@@ -1050,6 +1229,7 @@ def render_mermaid_to_png(diagram_code, output_png_path):
     fontFamily: 'Vazirmatn, "Segoe UI", Tahoma, sans-serif',
     flowchart: {{ curve: 'basis', htmlLabels: true }},
     themeVariables: {{
+      fontSize: '{font_size}px',
       primaryColor: '#e0f2fe',
       primaryBorderColor: '#0284c7',
       primaryTextColor: '#0f172a',
@@ -1076,7 +1256,8 @@ def render_mermaid_to_png(diagram_code, output_png_path):
             "--headless",
             "--disable-gpu",
             "--hide-scrollbars",
-            "--window-size=1600,1200",
+            f"--force-device-scale-factor={scale_factor}",
+            "--window-size=2400,2400",
             "--allow-file-access-from-files",
             "--virtual-time-budget=2500",
             f"--screenshot={raw_screenshot}",
@@ -1091,8 +1272,9 @@ def render_mermaid_to_png(diagram_code, output_png_path):
             bg = PILImage.new(im.mode, im.size, (255, 255, 255))
             diff = ImageChops.difference(im.convert("RGB"), bg)
             bbox = diff.getbbox()
+            dpi_val = int(96 * scale_factor)
             if bbox:
-                pad = 16
+                pad = int(16 * scale_factor)
                 crop_box = (
                     max(0, bbox[0] - pad),
                     max(0, bbox[1] - pad),
@@ -1100,9 +1282,9 @@ def render_mermaid_to_png(diagram_code, output_png_path):
                     min(im.size[1], bbox[3] + pad)
                 )
                 cropped = im.crop(crop_box)
-                cropped.save(abs_png)
+                cropped.save(abs_png, dpi=(dpi_val, dpi_val))
             else:
-                im.save(abs_png)
+                im.save(abs_png, dpi=(dpi_val, dpi_val))
             return True
         return False
     except Exception as e:
@@ -1131,6 +1313,19 @@ def _format_html_inlines(text):
         
     text = re.sub(r'</?[a-zA-Z][^>]*>', _save_tag, text)
     
+    # 1.5 Protect inline math ($...$) before HTML entity escaping
+    protected_math = []
+    def _save_math(m):
+        math_content = m.group(1)
+        if re.match(r'^\d+(\.\d+)?\s+and\s+', math_content):
+            return m.group(0)
+        if math_content.startswith(' ') or math_content.endswith(' '):
+            return m.group(0)
+        idx = len(protected_math)
+        protected_math.append(math_content)
+        return f"___KATEX_MATH_{idx}___"
+    text = re.sub(r'(?<!\\)\$((?:\\\$|[^\$\n])+?)(?<!\\)\$', _save_math, text)
+
     # 2. Escape standard HTML entities
     text = text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
     
@@ -1140,8 +1335,10 @@ def _format_html_inlines(text):
         return f'<code dir="ltr" class="ltr-isolate">{code_body}</code>'
     text = re.sub(r'`(.*?)`', _code_repl, text)
     
-    # 4. Inline math: $x$
-    text = re.sub(r'\$([^$]+)\$', r'<span class="math ltr-isolate" dir="ltr">\1</span>', text)
+    # 4. Inline math: restore as KaTeX container
+    for idx, math_content in enumerate(protected_math):
+        esc_attr = html.escape(math_content, quote=True)
+        text = text.replace(f"___KATEX_MATH_{idx}___", f'<span class="katex-inline ltr-isolate" dir="ltr" data-math="{esc_attr}">{esc_attr}</span>')
     
     # 5. Links: [text](url)
     text = re.sub(r'\[(.*?)\]\((.*?)\)', r'<a href="\2">\1</a>', text)
@@ -1258,7 +1455,7 @@ def _render_callout_or_blockquote(bq_lines):
         return ""
     
     first_line = bq_lines[0].strip()
-    callout_match = re.match(r'^\[!(NOTE|INFO|WARNING|CAUTION|DANGER|TIP)\]\s*(.*)$', first_line, re.IGNORECASE)
+    callout_match = re.match(r'^\[!(NOTE|INFO|WARNING|CAUTION|DANGER|TIP|IMPORTANT)\]\s*(.*)$', first_line, re.IGNORECASE)
     
     if callout_match:
         ctype = callout_match.group(1).upper()
@@ -1272,6 +1469,7 @@ def _render_callout_or_blockquote(bq_lines):
             'CAUTION': ('danger', '🛑', 'احتیاط', 'Caution'),
             'DANGER': ('danger', '🛑', 'خطر', 'Danger'),
             'TIP': ('tip', '💡', 'نکته کاربردی', 'Tip'),
+            'IMPORTANT': ('important', '🟣', 'مهم', 'Important'),
         }
         type_class, icon, title_fa, title_en = type_map.get(ctype, ('note', 'ℹ️', 'یادداشت', 'Note'))
         
@@ -1298,29 +1496,19 @@ def _render_callout_or_blockquote(bq_lines):
         content_html = "".join(f"<p>{_format_html_inlines(l)}</p>" for l in bq_lines if l.strip())
         return f'<blockquote class="formal-quote" {dir_attr}>{content_html}</blockquote>'
 
-def _render_executive_card(h1_text):
-    """Renders the primary document H1 heading as an executive card with gradient and metadata."""
+def _render_document_title(h1_text):
+    """Renders the primary document H1 title cleanly without artificial badges or metadata."""
     clean_h1 = re.sub(r'^[:\s\-]+', '', h1_text).strip()
     is_rtl = is_rtl_text(clean_h1)
     dir_attr = 'dir="rtl"' if is_rtl else 'dir="ltr"'
-    badge_text = "گزارش و مستندات رسمی" if is_rtl else "Executive Documentation"
-    engine_text = "سامانه تبدیل هوشمند اسناد" if is_rtl else "md_Converter Engine"
-    sub_text = "نسخه بهینه‌شده وکتور PDF" if is_rtl else "Modern Graphic Edition"
-    
-    return f"""<header class="executive-card" {dir_attr}>
-  <div class="executive-badge">{badge_text}</div>
-  <h1 class="executive-title">{_format_html_inlines(clean_h1)}</h1>
-  <div class="executive-footer">
-    <span class="executive-meta">{engine_text}</span>
-    <span class="executive-meta">{sub_text}</span>
-  </div>
-</header>"""
+    return f'<header class="doc-header" {dir_attr}><h1 class="document-title">{_format_html_inlines(clean_h1)}</h1></header>'
 
-def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mobile"):
+def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mobile", theme="graphic", mermaid_font_size=18):
     """
     Renders high-fidelity vector PDF from Markdown using Edge/Chrome headless.
-    Includes Vazirmatn Persian typography, executive card, GitHub callouts, and device presets.
+    Supports 'graphic' (Modern Vazirmatn tech look) and 'classic' (Formal Times New Roman / Nazanin look).
     """
+    is_formal = str(theme).lower() in ("classic", "formal", "word")
     browser_exe = find_headless_browser()
     if not browser_exe:
         print("    [!] No supported Chromium browser (Edge/Chrome/Brave) found for graphic PDF rendering.")
@@ -1384,9 +1572,46 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
                 has_mermaid = True
                 diagram_code = "\n".join(code_lines).strip()
                 html_body.append(f'<div class="mermaid-wrap"><pre class="mermaid">\n{diagram_code}\n</pre></div>')
+            elif fence_lang in ('math', 'latex', 'katex'):
+                math_code = "\n".join(code_lines).strip()
+                esc_math = html.escape(math_code, quote=True)
+                html_body.append(f'<div class="katex-display ltr-isolate" dir="ltr" data-math="{esc_math}"></div>')
             else:
                 code_text = "\n".join(code_lines).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
                 html_body.append(f"<pre><code>{code_text}</code></pre>")
+            continue
+            
+        # Block math: $$ ... $$
+        if stripped.startswith('$$'):
+            math_lines = []
+            if stripped == '$$':
+                i += 1
+                while i < n and lines[i].strip() != '$$':
+                    math_lines.append(lines[i])
+                    i += 1
+                if i < n and lines[i].strip() == '$$':
+                    i += 1
+                block_latex = "\n".join(math_lines).strip()
+            elif stripped.endswith('$$') and len(stripped) > 4:
+                block_latex = stripped[2:-2].strip()
+                i += 1
+            else:
+                rest = stripped[2:].strip()
+                if rest:
+                    math_lines.append(rest)
+                i += 1
+                while i < n and not lines[i].strip().endswith('$$'):
+                    math_lines.append(lines[i])
+                    i += 1
+                if i < n:
+                    last_line = lines[i].strip()
+                    end_rest = last_line[:-2].strip()
+                    if end_rest:
+                        math_lines.append(end_rest)
+                    i += 1
+                block_latex = "\n".join(math_lines).strip()
+            esc_latex = html.escape(block_latex, quote=True)
+            html_body.append(f'<div class="katex-display ltr-isolate" dir="ltr" data-math="{esc_latex}"></div>')
             continue
             
         # 2. Horizontal rule
@@ -1438,7 +1663,7 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
             
             if level == 1:
                 if not h1_encountered:
-                    html_body.append(_render_executive_card(heading_text))
+                    html_body.append(_render_document_title(heading_text))
                     h1_encountered = True
                 else:
                     html_body.append(f'<div class="section-h1-container" {dir_attr}><h1 class="section-h1">{_format_html_inlines(heading_text)}</h1></div>')
@@ -1519,6 +1744,7 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     fontFamily: 'Vazirmatn, "Segoe UI", Tahoma, sans-serif',
     flowchart: {{ curve: 'basis', htmlLabels: true }},
     themeVariables: {{
+      fontSize: '{mermaid_font_size}px',
       primaryColor: '#e0f2fe',
       primaryBorderColor: '#0284c7',
       primaryTextColor: '#0f172a',
@@ -1528,6 +1754,135 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     }}
   }});
 </script>"""
+
+    # KaTeX Offline Math Assets
+    base_app_dir = os.path.dirname(os.path.abspath(__file__))
+    local_katex_js = os.path.join(base_app_dir, "katex.min.js")
+    local_katex_css = os.path.join(base_app_dir, "katex.min.css")
+    local_fonts = os.path.join(base_app_dir, "fonts")
+
+    katex_head = ""
+    katex_script = ""
+    if os.path.isfile(local_katex_js) and os.path.isfile(local_katex_css):
+        fonts_url = ("file:///" + local_fonts.replace("\\", "/") + "/").replace(" ", "%20")
+        try:
+            with open(local_katex_css, "r", encoding="utf-8") as f:
+                css_content = f.read().replace("url(fonts/", f"url({fonts_url}")
+            with open(local_katex_js, "r", encoding="utf-8") as f:
+                js_content = f.read()
+            katex_head = f"<style>\n{css_content}\n</style>\n<script>\n{js_content}\n</script>"
+            katex_script = """<script>
+document.querySelectorAll('.katex-display[data-math]').forEach(function(el) {
+  try {
+    katex.render(el.getAttribute('data-math'), el, { displayMode: true, throwOnError: false });
+  } catch(e) {
+    el.textContent = el.getAttribute('data-math');
+  }
+});
+document.querySelectorAll('.katex-inline[data-math]').forEach(function(el) {
+  try {
+    katex.render(el.getAttribute('data-math'), el, { displayMode: false, throwOnError: false });
+  } catch(e) {
+    el.textContent = el.getAttribute('data-math');
+  }
+});
+</script>"""
+        except Exception:
+            katex_head = ""
+            katex_script = ""
+
+    formal_theme_css = """
+  /* Formal Classic Theme Overrides */
+  body {
+    font-family: 'Times New Roman', 'B Nazanin', 'Nazanin', 'Vazirmatn', 'Lotus', serif !important;
+    color: #111827 !important;
+  }
+  .doc-header {
+    margin: 0 0 24px 0 !important;
+    padding-bottom: 12px !important;
+    border-bottom: 2px solid #1f2937 !important;
+  }
+  .document-title {
+    font-size: 18pt !important;
+    color: #111827 !important;
+    font-weight: 700 !important;
+    border-bottom: none !important;
+    padding-bottom: 0 !important;
+    text-align: center !important;
+  }
+  .section-h1 {
+    font-size: 15pt !important;
+    color: #111827 !important;
+    font-weight: 700 !important;
+    border-bottom: 1.5px solid #374151 !important;
+  }
+  h2 {
+    background-color: transparent !important;
+    color: #111827 !important;
+    font-size: 13pt !important;
+    font-weight: 700 !important;
+    border-radius: 0 !important;
+  }
+  [dir="rtl"] h2, h2[dir="rtl"] {
+    border-right: 4px solid #1f2937 !important;
+    border-left: none !important;
+    padding-right: 8px !important;
+  }
+  [dir="ltr"] h2, h2[dir="ltr"] {
+    border-left: 4px solid #1f2937 !important;
+    border-right: none !important;
+    padding-left: 8px !important;
+  }
+  h3 {
+    color: #1f2937 !important;
+    font-size: 12pt !important;
+    font-weight: 700 !important;
+  }
+  .callout {
+    background-color: #f9fafb !important;
+    border-color: #374151 !important;
+    color: #111827 !important;
+    border-radius: 4px !important;
+    box-shadow: none !important;
+  }
+  .callout-header {
+    color: #111827 !important;
+  }
+  .callout-title {
+    color: #111827 !important;
+  }
+  .callout-note, .callout-warning, .callout-danger, .callout-tip {
+    background-color: #f9fafb !important;
+    border-color: #374151 !important;
+    color: #111827 !important;
+  }
+  .table-wrap {
+    border: 1px solid #6b7280 !important;
+    border-radius: 4px !important;
+  }
+  th {
+    background-color: #374151 !important;
+    color: #ffffff !important;
+    border: 1px solid #4b5563 !important;
+    font-size: 9.5pt !important;
+  }
+  th, td {
+    border: 1px solid #9ca3af !important;
+  }
+  tbody tr:nth-child(even) {
+    background-color: #f9fafb !important;
+  }
+  .badge {
+    background-color: #f3f4f6 !important;
+    color: #111827 !important;
+    border: 1px solid #9ca3af !important;
+    border-radius: 4px !important;
+  }
+  p[dir="rtl"], [dir="rtl"] p {
+    text-align: right !important;
+    direction: rtl !important;
+  }
+""" if is_formal else ""
 
     full_html = f"""<!DOCTYPE html>
 <html dir="{doc_dir}" lang="{doc_lang}">
@@ -1561,50 +1916,23 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     text-rendering: optimizeLegibility;
   }}
   
-  /* Executive Card */
-  .executive-card {{
-    background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
-    color: #ffffff;
-    border-radius: 12px;
-    padding: 22px 24px;
-    margin: 0 0 22px 0;
-    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.15);
+  /* Document Title & Headings */
+  .doc-header {{
+    margin: 0 0 20px 0;
     page-break-inside: avoid;
   }}
-  [dir="rtl"] .executive-card {{ text-align: right; }}
-  [dir="ltr"] .executive-card {{ text-align: left; }}
-  .executive-badge {{
-    display: inline-block;
-    background: rgba(255, 255, 255, 0.16);
-    color: #93c5fd;
-    border: 1px solid rgba(147, 197, 253, 0.35);
-    padding: 3px 12px;
-    border-radius: 9999px;
-    font-size: 8.5pt;
-    font-weight: 600;
-    margin-bottom: 12px;
-    letter-spacing: 0.3px;
+  .document-title {{
+    font-size: 19pt;
+    color: #0f172a;
+    font-weight: 800;
+    margin: 0;
+    padding-bottom: 8px;
+    border-bottom: 2.5px solid #2563eb;
+    line-height: 1.4;
+    page-break-after: avoid;
   }}
-  .executive-title {{
-    color: #ffffff !important;
-    font-size: 16.5pt !important;
-    font-weight: 800 !important;
-    margin: 0 0 14px 0 !important;
-    padding: 0 !important;
-    border: none !important;
-    line-height: 1.45 !important;
-  }}
-  .executive-footer {{
-    border-top: 1px solid rgba(255, 255, 255, 0.18);
-    padding-top: 10px;
-    margin-top: 6px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-size: 8.5pt;
-    color: #cbd5e1;
-  }}
-  .executive-meta {{ opacity: 0.9; }}
+  [dir="rtl"] .document-title {{ text-align: right; }}
+  [dir="ltr"] .document-title {{ text-align: left; }}
   
   /* Headings */
   .section-h1 {{
@@ -1660,10 +1988,16 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
   /* Paragraphs & Typography */
   p {{
     margin: 0 0 8px 0;
-    text-align: justify;
+    line-height: var(--line-height);
   }}
-  [dir="rtl"] p {{ text-align: justify; direction: rtl; }}
-  [dir="ltr"] p {{ text-align: left; direction: ltr; }}
+  p[dir="rtl"], [dir="rtl"] p {{
+    text-align: right !important;
+    direction: rtl !important;
+  }}
+  p[dir="ltr"], [dir="ltr"] p {{
+    text-align: left !important;
+    direction: ltr !important;
+  }}
   
   /* Callouts & Blockquotes */
   .callout {{
@@ -1700,6 +2034,11 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     background-color: #f0fdf4;
     border-color: #16a34a;
     color: #14532d;
+  }}
+  .callout-important {{
+    background-color: #f5f3ff;
+    border-color: #7c3aed;
+    color: #5b21b6;
   }}
   .callout-header {{
     display: flex;
@@ -1892,11 +2231,19 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     unicode-bidi: isolate !important;
     display: inline-block;
   }}
-  .math {{
-    font-family: 'Cambria Math', serif;
-    font-style: italic;
+  .katex, .katex-display {{
     direction: ltr !important;
     unicode-bidi: isolate !important;
+  }}
+  .katex-display {{
+    margin: 14px 0 !important;
+    text-align: center !important;
+  }}
+  .katex-inline {{
+    display: inline-block !important;
+    direction: ltr !important;
+    unicode-bidi: isolate !important;
+    vertical-align: middle !important;
   }}
   
   /* Images & Rules */
@@ -1959,11 +2306,23 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     height: auto !important;
     font-family: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif !important;
   }}
+  .mermaid .node text,
+  .mermaid .node foreignObject div,
+  .mermaid text {{
+    font-size: {mermaid_font_size}px !important;
+  }}
+  .mermaid .edgeLabel,
+  .mermaid .edgeLabel rect + g text {{
+    font-size: {max(9, int(mermaid_font_size * 0.85))}px !important;
+  }}
+  {formal_theme_css}
 </style>
+{katex_head}
 </head>
 <body>
 {''.join(html_body)}
 {mermaid_script}
+{katex_script}
 </body>
 </html>"""
 
@@ -1998,10 +2357,24 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
             except Exception:
                 pass
 
-def convert_markdown_file(input_file, engine="graphic", target="mobile", export_docx=True, export_pdf=True):
+def invert_mermaid_direction(text):
+    """
+    Replaces vertical flowchart directions (TD/TB) with Bottom-to-Top (BT).
+    Leaves horizontal flowcharts (LR/RL) untouched.
+    """
+    def replacer(match):
+        code = match.group(1)
+        new_code = re.sub(r'^(graph|flowchart)\s+(TD|TB)\b', r'\1 BT', code, flags=re.MULTILINE | re.IGNORECASE)
+        new_code = re.sub(r'^(graph|flowchart)\s*$', r'\1 BT', new_code, flags=re.MULTILINE | re.IGNORECASE)
+        return f"```mermaid{new_code}```"
+    return re.sub(r'```mermaid\b([\s\S]*?)```', replacer, text)
+
+
+def convert_markdown_file(input_file, engine="graphic", target="mobile", export_docx=True, export_pdf=True, theme=None, mermaid_bt=False, mermaid_font_size=18):
     """
     Converts a single markdown file to DOCX and/or vector PDF.
-    Keeps DOCX intact and uses the specified PDF engine ('graphic' or 'word') with graceful fallback.
+    Supports 'graphic' (Modern Vazirmatn style) and 'classic' (Formal Times New Roman / Nazanin style).
+    PDF generation uses the high-fidelity headless Chromium engine, with Word COM as fallback.
     """
     if not export_docx and not export_pdf:
         print(f"[md_Converter] No output formats selected for {os.path.basename(input_file)}.")
@@ -2016,48 +2389,48 @@ def convert_markdown_file(input_file, engine="graphic", target="mobile", export_
     out_docx = base_name + ".docx"
     out_pdf = base_name + ".pdf"
     
+    # Resolve theme from engine or explicit theme argument
+    if theme is None:
+        theme = "classic" if str(engine).lower() in ("classic", "formal", "word") else "graphic"
+    is_formal = theme in ("classic", "formal")
+    theme_label = "Formal Classic" if is_formal else "Modern Graphic"
+    
     print(f"\n[md_Converter] Processing: {os.path.basename(input_file)}")
     formats_str = "+".join(filter(None, ["DOCX" if export_docx else None, "PDF" if export_pdf else None]))
-    print(f"               Engine: {engine.upper()} | Preset: {target.upper()} | Outputs: {formats_str}")
+    print(f"               Style: {theme_label} | Preset: {target.upper()} | Outputs: {formats_str}")
     
     with open(input_file, "r", encoding="utf-8", errors="ignore") as f:
         md_text = f.read()
+
+    if mermaid_bt:
+        md_text = invert_mermaid_direction(md_text)
         
     docx_generated = False
     temp_docx_created = False
 
-    # 1. Generate DOCX if requested or if Word COM needs it
-    need_docx_for_conversion = export_docx or (export_pdf and engine == "word")
-    
-    if need_docx_for_conversion:
-        print(f" -> Generating DOCX: {os.path.basename(out_docx)}...")
-        parse_markdown_to_docx(md_text, out_docx, target=target)
+    # 1. Generate DOCX if requested
+    if export_docx:
+        print(f" -> Generating DOCX ({theme_label}): {os.path.basename(out_docx)}...")
+        parse_markdown_to_docx(md_text, out_docx, target=target, theme=theme, mermaid_font_size=mermaid_font_size)
         docx_generated = True
-        if not export_docx:
-            temp_docx_created = True
-        else:
-            print("    [OK] DOCX generated successfully.")
+        print("    [OK] DOCX generated successfully.")
             
     # 2. Generate PDF if requested
     pdf_ok = False
     if export_pdf:
-        print(f" -> Generating PDF: {os.path.basename(out_pdf)}...")
+        print(f" -> Generating PDF ({theme_label}): {os.path.basename(out_pdf)}...")
         
-        if engine == "graphic":
-            pdf_ok = convert_md_to_pdf_edge(md_text, out_pdf, base_dir=os.path.dirname(input_file), target_preset=target)
-            if not pdf_ok:
-                print("    [Notice] Graphic engine unavailable or failed. Attempting Word COM fallback...")
-                if not docx_generated:
-                    parse_markdown_to_docx(md_text, out_docx, target=target)
-                    docx_generated = True
-                    if not export_docx:
-                        temp_docx_created = True
-                pdf_ok = convert_docx_to_pdf_word(out_docx, out_pdf)
-        else:
+        # Primary vector engine: Headless Edge/Chrome with modern or formal CSS theme
+        pdf_ok = convert_md_to_pdf_edge(md_text, out_pdf, base_dir=os.path.dirname(input_file), target_preset=target, theme=theme, mermaid_font_size=mermaid_font_size)
+        
+        if not pdf_ok:
+            print("    [Notice] Browser headless PDF engine unavailable or failed. Attempting Word COM fallback...")
+            if not docx_generated:
+                parse_markdown_to_docx(md_text, out_docx, target=target, theme=theme, mermaid_font_size=mermaid_font_size)
+                docx_generated = True
+                if not export_docx:
+                    temp_docx_created = True
             pdf_ok = convert_docx_to_pdf_word(out_docx, out_pdf)
-            if not pdf_ok:
-                print("    [Notice] Word COM unavailable or failed. Attempting Graphic engine fallback...")
-                pdf_ok = convert_md_to_pdf_edge(md_text, out_pdf, base_dir=os.path.dirname(input_file), target_preset=target)
                 
         if pdf_ok:
             print("    [OK] PDF generated successfully.")
@@ -2077,7 +2450,7 @@ def convert_markdown_file(input_file, engine="graphic", target="mobile", export_
 
 def parse_cli_args(argv):
     """
-    Parses CLI flags (--engine, --target, --gui, --edit, export options) and collects file paths.
+    Parses CLI flags (--engine, --theme, --target, --gui, --edit, export options) and collects file paths.
     Returns: (engine, target, files, is_gui, export_docx, export_pdf, is_edit) or 7-tuple with None on help.
     """
     engine = "graphic"
@@ -2087,6 +2460,8 @@ def parse_cli_args(argv):
     files = []
     is_gui = False
     is_edit = False
+    mermaid_bt = False
+    mermaid_font_size = 18
     
     i = 1
     while i < len(argv):
@@ -2096,7 +2471,7 @@ def parse_cli_args(argv):
             continue
             
         if arg in ('-h', '--help', '/?'):
-            return None, None, None, False, False, False, False
+            return None, None, None, False, False, False, False, False, 18
             
         if arg == '--gui':
             is_gui = True
@@ -2107,6 +2482,19 @@ def parse_cli_args(argv):
             val = arg.split('=', 1)[1].strip().strip('"').strip("'")
             if os.path.isfile(val):
                 files.append(os.path.abspath(val))
+        elif arg in ('--mermaid-bt', '--bt'):
+            mermaid_bt = True
+        elif arg.startswith(('--mermaid-font-size=', '--font-size=')):
+            try:
+                mermaid_font_size = int(arg.split('=', 1)[1].strip())
+            except ValueError:
+                pass
+        elif arg in ('--mermaid-font-size', '--font-size') and i + 1 < len(argv):
+            try:
+                mermaid_font_size = int(argv[i + 1].strip())
+                i += 1
+            except ValueError:
+                pass
         elif arg.startswith('--target='):
             val = arg.split('=', 1)[1].strip().lower()
             if val in ('mobile', 'a4'):
@@ -2116,14 +2504,14 @@ def parse_cli_args(argv):
             if val in ('mobile', 'a4'):
                 target = val
                 i += 1
-        elif arg.startswith('--engine='):
+        elif arg.startswith(('--engine=', '--theme=', '--style=')):
             val = arg.split('=', 1)[1].strip().lower()
-            if val in ('graphic', 'word'):
-                engine = val
-        elif arg == '--engine' and i + 1 < len(argv):
+            if val in ('graphic', 'classic', 'formal', 'word'):
+                engine = "classic" if val in ("classic", "formal", "word") else "graphic"
+        elif arg in ('--engine', '--theme', '--style') and i + 1 < len(argv):
             val = argv[i + 1].strip().lower()
-            if val in ('graphic', 'word'):
-                engine = val
+            if val in ('graphic', 'classic', 'formal', 'word'):
+                engine = "classic" if val in ("classic", "formal", "word") else "graphic"
                 i += 1
         elif arg in ('--docx-only', '--only-docx'):
             export_docx = True
@@ -2153,22 +2541,25 @@ def parse_cli_args(argv):
                     print(f"[Warning] File not found or ignored: {arg}")
         i += 1
         
-    return engine, target, files, is_gui, export_docx, export_pdf, is_edit
+    return engine, target, files, is_gui, export_docx, export_pdf, is_edit, mermaid_bt, mermaid_font_size
 
 
 
 def main():
-    engine, target, target_files, is_gui_requested, export_docx, export_pdf, is_edit_requested = parse_cli_args(sys.argv)
+    engine, target, target_files, is_gui_requested, export_docx, export_pdf, is_edit_requested, mermaid_bt, mermaid_font_size = parse_cli_args(sys.argv)
     
     if engine is None:
         print("\nmd_Converter — Markdown to Professional DOCX & Vector PDF Converter")
         print("Usage:")
         print("    python md_Converter.py [file1.md] [file2.md] [options]")
         print("\nOptions:")
-        print("    --engine=graphic     Use Modern Graphic HTML/CSS Engine via Edge/Chrome (Default)")
-        print("    --engine=word        Use Classic Office Word COM Automation")
+        print("    --engine=graphic     Use Modern Graphic Style (Vazirmatn / Clean Tech, Default)")
+        print("    --engine=classic     Use Formal Classic Style (Times New Roman / B Nazanin Official)")
+        print("    --theme=classic      Alias for --engine=classic")
         print("    --target=mobile      Mobile & Tablet viewport optimization (155x235mm, Default)")
         print("    --target=a4          Standard Desktop A4 print format (210x297mm)")
+        print("    --mermaid-bt, --bt   Invert Mermaid flowcharts to Bottom-to-Top (BT)")
+        print("    --mermaid-font-size=N Mermaid diagram text size in px (Default: 18)")
         print("    --docx-only          Generate Word (DOCX) only")
         print("    --pdf-only           Generate Vector PDF only")
         print("    --no-docx            Do not generate Word (DOCX)")
@@ -2186,7 +2577,7 @@ def main():
     successful = []
     for fpath in target_files:
         out_docx, out_pdf = convert_markdown_file(
-            fpath, engine=engine, target=target, export_docx=export_docx, export_pdf=export_pdf
+            fpath, engine=engine, target=target, export_docx=export_docx, export_pdf=export_pdf, mermaid_bt=mermaid_bt, mermaid_font_size=mermaid_font_size
         )
         if out_docx or out_pdf:
             successful.append((fpath, out_docx, out_pdf))
