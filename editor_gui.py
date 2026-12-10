@@ -1302,7 +1302,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
 
     <div class="header-right">
       <div class="btn-group">
-        <button class="btn-icon active" id="btn-mode-editor" title="Toggle Editor pane">Editor</button>
+        <button class="btn-icon" id="btn-mode-editor" title="Toggle Editor pane">Editor</button>
         <button class="btn-icon active" id="btn-mode-preview" title="Toggle Preview pane">Preview</button>
       </div>
 
@@ -1430,7 +1430,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
   </div>
 
   <!-- Main Workspace -->
-  <div class="workspace" id="workspace">
+  <div class="workspace mode-preview-only" id="workspace">
     <div class="editor-pane" id="editor-pane">
       <textarea id="editor-textarea" spellcheck="false" placeholder="Type or paste Markdown content here..."></textarea>
     </div>
@@ -1681,12 +1681,17 @@ EDITOR_HTML = r"""<!DOCTYPE html>
             return attrs ? html.replace(/^<img/, `<img${attrs}`) : html;
           },
           html(t) {
-            const raw = window.marked.Renderer.prototype.html ? window.marked.Renderer.prototype.html.call(this, t) : (t.text || t.raw || '');
-            if (t.blockId !== undefined) {
-              const lineAttr = t.line !== undefined ? ` data-line="${t.line}"` : '';
-              return `<div data-block="${t.blockId}"${lineAttr}>${raw}</div>`;
+            // Raw HTML is escaped: the preview must never execute document-supplied
+            // markup (the page is bridged to native pywebview APIs).
+            const raw = (typeof t === 'object' && t !== null) ? (t.text || t.raw || '') : String(t || '');
+            const escaped = escapeHtml(raw);
+            if (t && t.block) {
+              let attrs = '';
+              if (t.blockId !== undefined) attrs += ` data-block="${t.blockId}"`;
+              if (t.line !== undefined) attrs += ` data-line="${t.line}"`;
+              return `<div${attrs}>${escaped}</div>\n`;
             }
-            return raw;
+            return escaped;
           }
         }
       });
@@ -1755,6 +1760,12 @@ EDITOR_HTML = r"""<!DOCTYPE html>
 
     function setSavedStatus(saved, justSaved = false) {
       isDirty = !saved;
+      try {
+        const api = window.pywebview && window.pywebview.api;
+        if (api && typeof api.set_dirty === 'function') {
+          api.set_dirty(isDirty);
+        }
+      } catch (e) {}
       if (btnSave) {
         if (saved) {
           btnSave.className = "btn btn-save is-saved" + (justSaved ? " just-saved" : "");
@@ -2817,7 +2828,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     const btnModeEditor = document.getElementById('btn-mode-editor');
     const btnModePreview = document.getElementById('btn-mode-preview');
 
-    let isEditorVisible = true;
+    let isEditorVisible = false;
     let isPreviewVisible = true;
 
     function setViewMode(mode) {
@@ -2854,6 +2865,7 @@ EDITOR_HTML = r"""<!DOCTYPE html>
 
     btnModeEditor.addEventListener('click', () => togglePane('editor'));
     btnModePreview.addEventListener('click', () => togglePane('preview'));
+    updateViewModeUI();
 
     // --- Draggable Workspace Splitter ---
     const workspaceSplitter = document.getElementById('workspace-splitter');
@@ -3360,29 +3372,42 @@ EDITOR_HTML = r"""<!DOCTYPE html>
     });
 
     // Save File logic
-    async function saveDocument() {
+    async function saveDocument(force = false) {
       if (activeInlineEditor) {
         commitActiveInlineEditor();
       }
       const api = window.pywebview && window.pywebview.api;
       if (!api) {
         showToast("Backend connection is initializing...", false);
-        return;
+        return false;
       }
       try {
-        const res = await api.save_file(textarea.value);
+        const res = await api.save_file(textarea.value, force === true);
         if (res && res.success) {
           setSavedStatus(true, true);
           showToast(res.message || "File saved successfully");
-        } else {
-          showToast((res && res.error) || "Error saving file", false);
+          return true;
         }
+        if (res && res.conflict && !force) {
+          const overwrite = window.confirm(
+            "This file was modified on disk since you opened it.\n\n" +
+            "Overwrite the external changes with the content in this window?"
+          );
+          if (overwrite) {
+            return saveDocument(true);
+          }
+          showToast("Save cancelled — reload the file to see the external changes.", false);
+          return false;
+        }
+        showToast((res && res.error) || "Error saving file", false);
+        return false;
       } catch (err) {
         showToast("Error saving file: " + err, false);
+        return false;
       }
     }
     if (btnSave) {
-      btnSave.addEventListener('click', saveDocument);
+      btnSave.addEventListener('click', () => saveDocument(false));
     }
 
     // Reload File from Disk & Auto-Sync
@@ -3624,7 +3649,8 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       }
       if (convertPopover) convertPopover.classList.remove('show');
       if (isDirty) {
-        await saveDocument();
+        const saved = await saveDocument(false);
+        if (!saved) return;
       }
       const api = window.pywebview && window.pywebview.api;
       if (api) {
@@ -3977,6 +4003,11 @@ EDITOR_HTML = r"""<!DOCTYPE html>
       });
     }
 
+    // Re-resolve local images once the native bridge is available.
+    window.addEventListener('pywebviewready', () => {
+      resolvePreviewImages();
+    });
+
     // Instant Synchronous Load from Injected Data
     function loadInitialContent() {
       try {
@@ -4019,13 +4050,67 @@ class MarkdownEditorAPI:
     """
     def __init__(self, file_path):
         self.file_path = os.path.abspath(file_path)
-        self.last_mtime = os.path.getmtime(self.file_path) if os.path.exists(self.file_path) else 0
+        self.last_mtime = 0
+        self.newline = "\n"
+        self.has_bom = False
+        self.dirty = False
+        self._detect_file_format()
 
-    def save_file(self, content):
+    def _detect_file_format(self):
+        """Record mtime, dominant newline style and UTF-8 BOM so saves preserve them."""
+        if not os.path.exists(self.file_path):
+            return
         try:
-            with open(self.file_path, "w", encoding="utf-8") as f:
-                f.write(content)
-            self.last_mtime = os.path.getmtime(self.file_path) if os.path.exists(self.file_path) else 0
+            with open(self.file_path, "rb") as f:
+                chunk = f.read(65536)
+            self.has_bom = chunk.startswith(b"\xef\xbb\xbf")
+            self.newline = "\r\n" if b"\r\n" in chunk else "\n"
+            self.last_mtime = os.path.getmtime(self.file_path)
+        except OSError:
+            self.last_mtime = 0
+
+    def set_dirty(self, dirty):
+        self.dirty = bool(dirty)
+        return {"success": True}
+
+    def save_file(self, content, force=False):
+        try:
+            if not force and self.last_mtime and os.path.exists(self.file_path):
+                try:
+                    current_mtime = os.path.getmtime(self.file_path)
+                except OSError:
+                    current_mtime = self.last_mtime
+                if current_mtime > self.last_mtime + 0.05:
+                    return {
+                        "success": False,
+                        "conflict": True,
+                        "error": "The file was modified on disk. Overwrite the external changes?",
+                    }
+
+            text = str(content).replace("\r\n", "\n")
+            if self.newline == "\r\n":
+                text = text.replace("\n", "\r\n")
+            data = text.encode("utf-8")
+            if self.has_bom:
+                data = b"\xef\xbb\xbf" + data
+
+            out_dir = os.path.dirname(self.file_path) or os.getcwd()
+            fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".md_save_", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.file_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+
+            self.last_mtime = os.path.getmtime(self.file_path)
+            self.dirty = False
             return {"success": True, "message": "File saved successfully."}
         except Exception as e:
             return {"success": False, "error": f"Error saving file: {str(e)}"}
@@ -4048,9 +4133,10 @@ class MarkdownEditorAPI:
         try:
             if not os.path.exists(self.file_path):
                 return {"success": False, "error": "File does not exist on disk."}
-            with open(self.file_path, "r", encoding="utf-8") as f:
+            with open(self.file_path, "r", encoding="utf-8-sig") as f:
                 content = f.read()
-            self.last_mtime = os.path.getmtime(self.file_path) if os.path.exists(self.file_path) else 0
+            self._detect_file_format()
+            self.dirty = False
             return {
                 "success": True,
                 "content": content,
@@ -4063,7 +4149,7 @@ class MarkdownEditorAPI:
         try:
             if os.path.exists(self.file_path):
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform.startswith('win') else 0
-                subprocess.Popen(f'explorer /select,"{self.file_path}"', creationflags=creationflags)
+                subprocess.Popen(["explorer", f"/select,{self.file_path}"], creationflags=creationflags)
                 return {"success": True}
         except Exception as e:
             return {"success": False, "error": str(e)}
@@ -4102,6 +4188,26 @@ class MarkdownEditorAPI:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
+    @staticmethod
+    def _looks_like_image(head, ext):
+        """Cheap magic-byte check so the preview bridge cannot read arbitrary files."""
+        if ext == 'png':
+            return head.startswith(b'\x89PNG\r\n\x1a\n')
+        if ext in ('jpg', 'jpeg'):
+            return head.startswith(b'\xff\xd8\xff')
+        if ext == 'gif':
+            return head.startswith((b'GIF87a', b'GIF89a'))
+        if ext == 'webp':
+            return head.startswith(b'RIFF') and head[8:12] == b'WEBP'
+        if ext == 'bmp':
+            return head.startswith(b'BM')
+        if ext == 'ico':
+            return head.startswith(b'\x00\x00\x01\x00')
+        if ext == 'svg':
+            probe = head.lstrip(b'\xef\xbb\xbf \t\r\n').lower()
+            return probe.startswith(b'<svg') or probe.startswith(b'<?xml')
+        return False
+
     def get_image_data_uri(self, path):
         try:
             clean_path = path.strip().strip('<>').strip('"\'')
@@ -4115,21 +4221,27 @@ class MarkdownEditorAPI:
                 doc_dir = os.path.dirname(self.file_path) if self.file_path else os.getcwd()
                 clean_path = os.path.normpath(os.path.join(doc_dir, clean_path))
 
+            mime_map = {
+                'png': 'image/png',
+                'jpg': 'image/jpeg',
+                'jpeg': 'image/jpeg',
+                'webp': 'image/webp',
+                'gif': 'image/gif',
+                'svg': 'image/svg+xml',
+                'bmp': 'image/bmp',
+                'ico': 'image/x-icon'
+            }
+            ext = os.path.splitext(clean_path)[1].lower().lstrip('.')
+            if ext not in mime_map:
+                return {"success": False, "error": "Preview is limited to image files."}
             if os.path.isfile(clean_path):
                 if os.path.getsize(clean_path) > 30 * 1024 * 1024:
                     return {"success": False, "error": "Image file too large for inline preview (>30MB)"}
-                ext = os.path.splitext(clean_path)[1].lower().lstrip('.')
-                mime_map = {
-                    'png': 'image/png',
-                    'jpg': 'image/jpeg',
-                    'jpeg': 'image/jpeg',
-                    'webp': 'image/webp',
-                    'gif': 'image/gif',
-                    'svg': 'image/svg+xml',
-                    'bmp': 'image/bmp',
-                    'ico': 'image/x-icon'
-                }
-                mime = mime_map.get(ext, 'image/jpeg')
+                with open(clean_path, 'rb') as f:
+                    head = f.read(4096)
+                if not self._looks_like_image(head, ext):
+                    return {"success": False, "error": "File content is not a valid image."}
+                mime = mime_map[ext]
                 with open(clean_path, 'rb') as f:
                     b64 = base64.b64encode(f.read()).decode('ascii')
                 return {"success": True, "data_uri": f"data:{mime};base64,{b64}"}
@@ -4321,6 +4433,12 @@ def copy_png_to_windows_clipboard(png_path):
         return False
 
 
+def _json_for_script(payload):
+    """Serialise a payload for inline <script> embedding without allowing tag breakout."""
+    text = json.dumps(payload, ensure_ascii=True)
+    return text.replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
+
+
 def open_editor(file_path=None):
     """Launches the maximized pywebview Markdown editor window."""
     if file_path:
@@ -4358,7 +4476,7 @@ def open_editor(file_path=None):
     
     # Read file content upfront in Python for zero-latency instant rendering
     try:
-        with open(abs_path, "r", encoding="utf-8") as f:
+        with open(abs_path, "r", encoding="utf-8-sig") as f:
             content = f.read()
     except Exception as e:
         content = f"# Error reading file\n\n{str(e)}"
@@ -4381,7 +4499,7 @@ def open_editor(file_path=None):
         "content": content,
         "isRtl": is_rtl
     }
-    payload_json = json.dumps(initial_payload)
+    payload_json = _json_for_script(initial_payload)
 
     has_mermaid = bool(re.search(r'```mermaid\b', content))
 
@@ -4472,10 +4590,16 @@ def open_editor(file_path=None):
         icon_path = None
 
     # Write self-contained HTML to a temp file to bypass WebView2 2MB NavigateToString limit
-    temp_dir = tempfile.gettempdir()
-    temp_html_path = os.path.join(temp_dir, f"md_editor_{os.getpid()}.html")
-    with open(temp_html_path, "w", encoding="utf-8") as f:
-        f.write(final_html)
+    fd, temp_html_path = tempfile.mkstemp(prefix="md_editor_", suffix=".html")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(final_html)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
     # Open window with on_top=False for standard z-index behavior
     window = webview.create_window(
@@ -4496,7 +4620,26 @@ def open_editor(file_path=None):
         except Exception:
             pass
 
+    def on_closing():
+        if not api.dirty:
+            return True
+        if not sys.platform.startswith('win'):
+            return True
+        try:
+            MB_YESNO = 0x04
+            MB_ICONWARNING = 0x30
+            result = ctypes.windll.user32.MessageBoxW(
+                None,
+                "You have unsaved changes.\n\nClose the editor and discard them?",
+                "Markdown Editor",
+                MB_YESNO | MB_ICONWARNING,
+            )
+            return result == 6  # IDYES
+        except Exception:
+            return True
+
     window.events.closed += cleanup
+    window.events.closing += on_closing
     webview.start(icon=icon_path)
     cleanup()
 
@@ -4515,7 +4658,7 @@ if __name__ == '__main__':
             else:
                 target = raw_target
         open_editor(target)
-    except Exception as exc:
+    except Exception:
         try:
             import traceback
             from tkinter import messagebox

@@ -1,24 +1,78 @@
 Windows Registry Editor Version 5.00
 
 ; ====================================================================
-; md_Converter Windows Explorer Context Menu (Single Dedicated Item)
+; md_Converter Windows Explorer Context Menu
+;
+; NOTE: The absolute paths below are examples from the original
+; author's machine (D:\Apps\... and C:\Users\aliak\...). They will not
+; work on another computer. Use install_context_menu.ps1 to register
+; the same menu with this machine's actual paths:
+;
+;   powershell -ExecutionPolicy Bypass -File .\install_context_menu.ps1
+;
+; .md / .markdown: one flat top-level command (Open Editor), no submenu.
+; .docx: cascading menu with two commands.
 ; ====================================================================
 
-; --- .md Extension ---
+; Clean up previous generations (submenu, legacy items and current flat items)
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_1_Quick]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_2_A4]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_3_GUI]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_01_OpenEditor]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_02_ConvertPDF]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_03_ConvertWord]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_04_ConvertBoth]
 
-[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter]
-@="تبدیل مارک‌دان (md_Converter)"
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_1_Quick]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_2_A4]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_3_GUI]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_01_OpenEditor]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_02_ConvertPDF]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_03_ConvertWord]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_04_ConvertBoth]
+
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.docx\shell\md_Converter]
+
+
+; --- .md Extension (flat, no submenu) ---
+
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_01_OpenEditor]
+"MUIVerb"="Open Editor"
 "Icon"="D:\\Apps\\_Other_Tools\\md_Converter\\app_icon.ico"
 
-[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter\command]
-@="\"C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\pythonw.exe\" \"D:\\Apps\\_Other_Tools\\md_Converter\\editor_gui.py\" \"%1\""
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_01_OpenEditor\command]
+@="\"C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\pythonw.exe\" \"D:\\Apps\\_Other_Tools\\md_Converter\\md_Converter.py\" --edit \"%1\""
 
 
-; --- .markdown Extension ---
+; --- .markdown Extension (flat, no submenu) ---
 
-[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter]
-@="تبدیل مارک‌دان (md_Converter)"
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_01_OpenEditor]
+"MUIVerb"="Open Editor"
 "Icon"="D:\\Apps\\_Other_Tools\\md_Converter\\app_icon.ico"
 
-[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter\command]
-@="\"C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\pythonw.exe\" \"D:\\Apps\\_Other_Tools\\md_Converter\\editor_gui.py\" \"%1\""
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_01_OpenEditor\command]
+@="\"C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\pythonw.exe\" \"D:\\Apps\\_Other_Tools\\md_Converter\\md_Converter.py\" --edit \"%1\""
+
+
+; --- .docx Extension (Word to Markdown, cascading) ---
+
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.docx\shell\md_Converter]
+"MUIVerb"="md_Converter"
+"Icon"="D:\\Apps\\_Other_Tools\\md_Converter\\app_icon.ico"
+"SubCommands"=""
+
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.docx\shell\md_Converter\shell\01_ConvertToMarkdown]
+"MUIVerb"="Convert to Markdown"
+"Icon"="D:\\Apps\\_Other_Tools\\md_Converter\\app_icon.ico"
+
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.docx\shell\md_Converter\shell\01_ConvertToMarkdown\command]
+@="\"C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\pythonw.exe\" \"D:\\Apps\\_Other_Tools\\md_Converter\\md_Converter.py\" \"%1\""
+
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.docx\shell\md_Converter\shell\02_ConvertAndOpen]
+"MUIVerb"="Convert to Markdown && Open in Editor"
+"Icon"="D:\\Apps\\_Other_Tools\\md_Converter\\app_icon.ico"
+
+[HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.docx\shell\md_Converter\shell\02_ConvertAndOpen\command]
+@="\"C:\\Users\\aliak\\AppData\\Local\\Programs\\Python\\Python311\\pythonw.exe\" \"D:\\Apps\\_Other_Tools\\md_Converter\\md_Converter.py\" --edit \"%1\""

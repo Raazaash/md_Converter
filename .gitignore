@@ -61,3 +61,7 @@ ehthumbs.db
 *~
 .agents/
 .codegraph/
+
+# Test tooling
+.pytest_cache/
+.coverage

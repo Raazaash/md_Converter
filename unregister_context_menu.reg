@@ -1,17 +1,31 @@
 Windows Registry Editor Version 5.00
 
 ; ====================================================================
-; Remove md_Converter Context Menu from .md and .markdown
+; Remove md_Converter Context Menu from .md, .markdown and .docx
 ; ====================================================================
 
+; .md: current flat items + older submenu/legacy items
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_01_OpenEditor]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_02_ConvertPDF]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_03_ConvertWord]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_04_ConvertBoth]
 [-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter]
 [-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_1_Quick]
 [-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_2_A4]
 [-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.md\shell\md_Converter_3_GUI]
 
+; .markdown: current flat items + older submenu/legacy items
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_01_OpenEditor]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_02_ConvertPDF]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_03_ConvertWord]
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_04_ConvertBoth]
 [-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter]
 [-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_1_Quick]
 [-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_2_A4]
 [-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.markdown\shell\md_Converter_3_GUI]
 
+; .docx
+[-HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\.docx\shell\md_Converter]
+
+; legacy cascading-menu definition
 [-HKEY_CURRENT_USER\Software\Classes\md_Converter.Menu]
