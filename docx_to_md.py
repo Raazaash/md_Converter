@@ -3,6 +3,7 @@
 import hashlib
 import os
 import re
+import unicodedata
 from pathlib import Path
 from docx import Document
 from docx.oxml import parse_xml
@@ -220,6 +221,386 @@ def _render_segments(segments):
     return "".join(out)
 
 
+# ---------------------------------------------------------------------------
+# Lightweight OMML (Office Math Markup Language) -> LaTeX conversion
+# ---------------------------------------------------------------------------
+
+_MATH_NAMESPACE = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+_MATH_PREFIX = "{" + _MATH_NAMESPACE + "}"
+
+
+def _m(tag):
+    return _MATH_PREFIX + tag
+
+
+def _omml_local_name(element):
+    tag = getattr(element, "tag", "")
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1]
+
+
+_MATH_GREEK = {
+    "α": r"\alpha", "β": r"\beta", "γ": r"\gamma", "δ": r"\delta",
+    "ε": r"\epsilon", "ϵ": r"\epsilon", "ζ": r"\zeta", "η": r"\eta",
+    "θ": r"\theta", "ϑ": r"\vartheta", "ι": r"\iota", "κ": r"\kappa",
+    "λ": r"\lambda", "μ": r"\mu", "ν": r"\nu", "ξ": r"\xi",
+    "ο": "o", "π": r"\pi", "ϖ": r"\varpi", "ρ": r"\rho",
+    "ϱ": r"\varrho", "σ": r"\sigma", "ς": r"\varsigma", "τ": r"\tau",
+    "υ": r"\upsilon", "φ": r"\phi", "ϕ": r"\phi", "χ": r"\chi",
+    "ψ": r"\psi", "ω": r"\omega",
+    "Γ": r"\Gamma", "Δ": r"\Delta", "Θ": r"\Theta", "Λ": r"\Lambda",
+    "Ξ": r"\Xi", "Π": r"\Pi", "Σ": r"\Sigma", "Υ": r"\Upsilon",
+    "Φ": r"\Phi", "Ψ": r"\Psi", "Ω": r"\Omega",
+}
+
+_MATH_SYMBOLS = {
+    "×": r"\times", "÷": r"\div", "±": r"\pm", "∓": r"\mp",
+    "≤": r"\le", "≥": r"\ge", "≠": r"\ne", "≈": r"\approx",
+    "≡": r"\equiv", "∼": r"\sim", "≅": r"\cong", "∝": r"\propto",
+    "∞": r"\infty", "∂": r"\partial", "∇": r"\nabla", "√": r"\surd",
+    "∈": r"\in", "∉": r"\notin", "∋": r"\ni", "⊂": r"\subset",
+    "⊃": r"\supset", "⊆": r"\subseteq", "⊇": r"\supseteq",
+    "∪": r"\cup", "∩": r"\cap", "∖": r"\setminus",
+    "∅": r"\emptyset", "∀": r"\forall", "∃": r"\exists",
+    "¬": r"\neg", "∧": r"\wedge", "∨": r"\vee",
+    "→": r"\rightarrow", "←": r"\leftarrow", "↔": r"\leftrightarrow",
+    "⇒": r"\Rightarrow", "⇐": r"\Leftarrow", "⇔": r"\Leftrightarrow",
+    "↦": r"\mapsto", "⋅": r"\cdot", "·": r"\cdot", "∘": r"\circ",
+    "∗": r"\ast", "⊕": r"\oplus", "⊗": r"\otimes",
+    "∣": r"\mid", "∥": r"\parallel", "⊥": r"\perp",
+    "…": r"\ldots", "⋯": r"\cdots", "⋮": r"\vdots", "⋱": r"\ddots",
+    "′": r"\prime", "″": r"\prime\prime",
+    "∑": r"\sum", "∏": r"\prod", "∫": r"\int", "∬": r"\iint",
+    "∭": r"\iiint", "∮": r"\oint", "∯": r"\oiint", "∰": r"\oiiint",
+    "∐": r"\coprod", "⋃": r"\bigcup", "⋂": r"\bigcap",
+    "⋁": r"\bigvee", "⋀": r"\bigwedge",
+    "ℝ": r"\mathbb{R}", "ℕ": r"\mathbb{N}", "ℤ": r"\mathbb{Z}",
+    "ℚ": r"\mathbb{Q}", "ℂ": r"\mathbb{C}", "ℓ": r"\ell",
+    "°": r"^{\circ}", "−": "-", "–": "-", "—": "-",
+}
+
+_MATH_UNICODE = dict(_MATH_GREEK)
+_MATH_UNICODE.update(_MATH_SYMBOLS)
+
+_MATH_TEXT_ESCAPES = {
+    "\\": r"\backslash{}",
+    "{": r"\{",
+    "}": r"\}",
+    "$": r"\$",
+    "%": r"\%",
+    "&": r"\&",
+    "#": r"\#",
+    "_": r"\_",
+    "^": r"\^{}",
+    "~": r"\sim",
+}
+
+_NARY_OPERATORS = {
+    "∑": r"\sum", "∏": r"\prod", "∫": r"\int", "∬": r"\iint",
+    "∭": r"\iiint", "∮": r"\oint", "∯": r"\oiint", "∰": r"\oiiint",
+    "∐": r"\coprod", "⋃": r"\bigcup", "⋂": r"\bigcap",
+    "⋁": r"\bigvee", "⋀": r"\bigwedge",
+}
+
+_DELIMITERS = {
+    "(": "(", ")": ")", "[": "[", "]": "]",
+    "{": r"\{", "}": r"\}",
+    "|": "|", "‖": r"\|",
+    "⟨": r"\langle", "⟩": r"\rangle",
+    "<": r"\langle", ">": r"\rangle",
+    "⌊": r"\lfloor", "⌋": r"\rfloor",
+    "⌈": r"\lceil", "⌉": r"\rceil",
+}
+
+_ACCENTS = {
+    "\u0302": r"\hat", "^": r"\hat",
+    "\u0304": r"\bar", "\u0305": r"\bar", "\u00AF": r"\bar",
+    "\u20D7": r"\vec", "\u2192": r"\vec",
+    "\u0307": r"\dot", "\u0308": r"\ddot",
+    "\u0303": r"\tilde", "\u030C": r"\check",
+    "\u0306": r"\breve", "\u0301": r"\acute", "\u0300": r"\grave",
+}
+
+_FUNCTION_NAMES = {
+    "sin", "cos", "tan", "cot", "sec", "csc",
+    "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "coth",
+    "log", "ln", "lg", "exp", "lim", "max", "min", "det", "gcd",
+    "sup", "inf", "arg", "deg", "dim", "ker", "hom",
+}
+
+
+def _omml_text_to_latex(text):
+    """Convert an OMML text run (including Unicode math symbols) to LaTeX."""
+    if not text:
+        return ""
+    # NFKC converts mathematical alphanumeric symbols (𝑥, 𝐚, 𝟏) to ASCII.
+    text = unicodedata.normalize("NFKC", text)
+    out = []
+    for index, ch in enumerate(text):
+        if ch in _MATH_UNICODE:
+            mapped = _MATH_UNICODE[ch]
+            if (
+                mapped.startswith("\\")
+                and index + 1 < len(text)
+                and text[index + 1].isascii()
+                and text[index + 1].isalpha()
+            ):
+                mapped += " "
+            out.append(mapped)
+        elif ch in _MATH_TEXT_ESCAPES:
+            out.append(_MATH_TEXT_ESCAPES[ch])
+        elif ch in ("\n", "\r", "\t"):
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _omml_prop(properties, name, default=None):
+    if properties is None:
+        return default
+    element = properties.find(_m(name))
+    if element is None:
+        return default
+    value = element.get(_m("val"))
+    return default if value is None else value
+
+
+def _omml_flag(properties, name):
+    if properties is None:
+        return False
+    element = properties.find(_m(name))
+    if element is None:
+        return False
+    value = element.get(_m("val"), "1")
+    return str(value).lower() not in ("0", "false", "off")
+
+
+def _omml_child_latex(parent, name):
+    child = parent.find(_m(name))
+    if child is None:
+        return ""
+    return _omml_children_latex(child).strip()
+
+
+def _omml_children_latex(parent):
+    parts = []
+    for child in parent:
+        if not isinstance(child.tag, str) or not child.tag.startswith(_MATH_PREFIX):
+            continue
+        local = _omml_local_name(child)
+        if local.endswith("Pr") or local in ("ctrlPr", "argPr"):
+            continue
+        parts.append(_omml_node_to_latex(child))
+    return "".join(parts)
+
+
+def _omml_math_atom(expression):
+    expression = (expression or "").strip()
+    if not expression:
+        return "{}"
+    if re.fullmatch(r"[A-Za-z0-9]", expression):
+        return expression
+    if re.fullmatch(r"\\[A-Za-z]+", expression):
+        return expression
+    return "{" + expression + "}"
+
+
+def _omml_delimiter(value):
+    if value is None or value == "":
+        return "."
+    return _DELIMITERS.get(value, value)
+
+
+def _omml_node_to_latex(node):
+    local = _omml_local_name(node)
+
+    if local == "t":
+        return _omml_text_to_latex(node.text or "")
+
+    if local == "r":
+        return _omml_text_to_latex(
+            "".join(text.text for text in node.iter(_m("t")) if text.text)
+        )
+
+    if local == "f":
+        numerator = _omml_child_latex(node, "num")
+        denominator = _omml_child_latex(node, "den")
+        return f"\\frac{{{numerator}}}{{{denominator}}}"
+
+    if local == "sSup":
+        base = _omml_math_atom(_omml_child_latex(node, "e"))
+        superscript = _omml_child_latex(node, "sup")
+        return f"{base}^{{{superscript}}}"
+
+    if local == "sSub":
+        base = _omml_math_atom(_omml_child_latex(node, "e"))
+        subscript = _omml_child_latex(node, "sub")
+        return f"{base}_{{{subscript}}}"
+
+    if local == "sSubSup":
+        base = _omml_math_atom(_omml_child_latex(node, "e"))
+        subscript = _omml_child_latex(node, "sub")
+        superscript = _omml_child_latex(node, "sup")
+        return f"{base}_{{{subscript}}}^{{{superscript}}}"
+
+    if local == "sPre":
+        base = _omml_math_atom(_omml_child_latex(node, "e"))
+        subscript = _omml_child_latex(node, "sub")
+        superscript = _omml_child_latex(node, "sup")
+        return f"{{}}_{{{subscript}}}^{{{superscript}}}{base}"
+
+    if local == "rad":
+        properties = node.find(_m("radPr"))
+        degree = "" if _omml_flag(properties, "degHide") else _omml_child_latex(node, "deg")
+        body = _omml_child_latex(node, "e")
+        if degree:
+            return f"\\sqrt[{degree}]{{{body}}}"
+        return f"\\sqrt{{{body}}}"
+
+    if local == "nary":
+        properties = node.find(_m("naryPr"))
+        operator_char = _omml_prop(properties, "chr", "∫")
+        operator = _NARY_OPERATORS.get(
+            operator_char, _omml_text_to_latex(operator_char) or r"\int"
+        )
+        subscript = "" if _omml_flag(properties, "subHide") else _omml_child_latex(node, "sub")
+        superscript = "" if _omml_flag(properties, "supHide") else _omml_child_latex(node, "sup")
+        body = _omml_child_latex(node, "e")
+        limits = ""
+        if subscript:
+            limits += f"_{{{subscript}}}"
+        if superscript:
+            limits += f"^{{{superscript}}}"
+        return operator + limits + ((" " + body) if body else "")
+
+    if local == "d":
+        properties = node.find(_m("dPr"))
+        begin = _omml_prop(properties, "begChr", "(")
+        end = _omml_prop(properties, "endChr", ")")
+        separator = _omml_prop(properties, "sepChr", "|") or "|"
+        expressions = [
+            _omml_children_latex(expr) for expr in node.findall(_m("e"))
+        ]
+        body = separator.join(expressions)
+        return (
+            f"\\left{_omml_delimiter(begin)}{body}"
+            f"\\right{_omml_delimiter(end)}"
+        )
+
+    if local == "m":
+        rows = []
+        for row in node.findall(_m("mr")):
+            cells = [_omml_children_latex(cell) for cell in row.findall(_m("e"))]
+            rows.append(" & ".join(cells))
+        return "\\begin{matrix}" + " \\\\ ".join(rows) + "\\end{matrix}"
+
+    if local == "func":
+        name = _omml_child_latex(node, "fName").strip()
+        argument = _omml_child_latex(node, "e").strip()
+        if not name:
+            return argument
+        if re.fullmatch(r"[A-Za-z]+", name) and name.lower() in _FUNCTION_NAMES:
+            name = "\\" + name.lower()
+        return f"{name}({argument})"
+
+    if local == "acc":
+        properties = node.find(_m("accPr"))
+        accent_char = _omml_prop(properties, "chr", "\u0302")
+        accent = _ACCENTS.get(accent_char, r"\hat")
+        body = _omml_child_latex(node, "e")
+        return f"{accent}{{{body}}}"
+
+    if local == "bar":
+        properties = node.find(_m("barPr"))
+        position = _omml_prop(properties, "pos", "top")
+        command = r"\underline" if position == "bottom" else r"\overline"
+        return f"{command}{{{_omml_child_latex(node, 'e')}}}"
+
+    if local == "groupChr":
+        properties = node.find(_m("groupChrPr"))
+        character = _omml_prop(properties, "chr", "⏞")
+        position = _omml_prop(properties, "pos", "top")
+        command = r"\underbrace" if position == "bottom" or character == "⏟" else r"\overbrace"
+        return f"{command}{{{_omml_child_latex(node, 'e')}}}"
+
+    if local == "limLow":
+        base = _omml_child_latex(node, "e")
+        limit = _omml_child_latex(node, "lim")
+        if base:
+            return f"{_omml_math_atom(base)}_{{{limit}}}"
+        return f"_{{{limit}}}"
+
+    if local == "limUpp":
+        base = _omml_child_latex(node, "e")
+        limit = _omml_child_latex(node, "lim")
+        if base:
+            return f"{_omml_math_atom(base)}^{{{limit}}}"
+        return f"^{{{limit}}}"
+
+    if local == "eqArr":
+        rows = [_omml_children_latex(row) for row in node.findall(_m("e"))]
+        return "\\begin{aligned}" + " \\\\ ".join(rows) + "\\end{aligned}"
+
+    # Containers such as oMath, oMathPara, e, num, den, box, borderBox, phant.
+    return _omml_children_latex(node)
+
+
+def _omml_plain_fallback(element):
+    try:
+        text = "".join(
+            node.text for node in element.iter(_m("t")) if node.text
+        )
+    except Exception:
+        text = ""
+    return _clean_text(text).strip()
+
+
+def omml_to_latex(element, display=False):
+    """Convert one ``m:oMath`` / ``m:oMathPara`` element to Markdown math.
+
+    Conversion is isolated per equation: a malformed or exotic equation returns
+    safe plain text (or ``[math]``) and never prevents later equations from
+    being converted.
+    """
+    is_display = display or _omml_local_name(element) == "oMathPara"
+    try:
+        if _omml_local_name(element) == "oMathPara":
+            math_children = [
+                child
+                for child in element
+                if isinstance(child.tag, str) and _omml_local_name(child) == "oMath"
+            ]
+            if len(math_children) > 1:
+                body = " \\\\ ".join(
+                    _omml_children_latex(child) for child in math_children
+                )
+            elif math_children:
+                body = _omml_children_latex(math_children[0])
+            else:
+                body = _omml_children_latex(element)
+        else:
+            body = _omml_children_latex(element)
+
+        body = body.strip()
+        if not body:
+            body = _omml_plain_fallback(element)
+
+        if not body:
+            return "[math]"
+        if is_display:
+            return "$$\n" + body + "\n$$"
+        return "$" + body + "$"
+    except Exception:
+        fallback = _omml_plain_fallback(element)
+        return fallback or "[math]"
+
+
+# Private alias for integrations that prefer the underscored helper name.
+_omml_to_latex = omml_to_latex
+
+
 class _DocxConverter:
     def __init__(self, doc, image_dir, image_rel_prefix):
         self.doc = doc
@@ -328,6 +709,16 @@ class _DocxConverter:
                 ref = self._register_note_ref("en", child.get(qn("w:id")), self.endnotes)
                 if ref:
                     segs.append((ref, (False, False, False, False), True))
+            elif tag == qn("m:oMathPara"):
+                _flush_text()
+                segs.append(
+                    (omml_to_latex(child, display=True), (False, False, False, False), True)
+                )
+            elif tag == qn("m:oMath"):
+                _flush_text()
+                segs.append(
+                    (omml_to_latex(child, display=False), (False, False, False, False), True)
+                )
 
         _flush_text()
         return segs
@@ -336,7 +727,15 @@ class _DocxConverter:
         """Walk inline XML, including content controls and field wrappers."""
         for child in parent:
             tag = child.tag
-            if tag == qn("w:r"):
+            if tag == qn("m:oMathPara"):
+                segments.append(
+                    (omml_to_latex(child, display=True), (False, False, False, False), True)
+                )
+            elif tag == qn("m:oMath"):
+                segments.append(
+                    (omml_to_latex(child, display=False), (False, False, False, False), True)
+                )
+            elif tag == qn("w:r"):
                 segments.extend(self._run_segments(child, strip_formatting=strip_formatting))
             elif tag == qn("w:hyperlink"):
                 r_id = child.get(qn("r:id"))

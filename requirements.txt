@@ -3,6 +3,7 @@ python-docx>=1.1.0
 Pillow>=10.0.0
 lxml>=5.0.0
 latex2mathml>=3.77.0
+pypdf>=5.0.0
 
 # Editor (optional; only needed for --edit / --gui / editor_gui.pyw)
 pywebview>=6.0.0

@@ -14,6 +14,7 @@ import contextlib
 import subprocess
 import tempfile
 import html
+import unicodedata
 from PIL import Image as PILImage, ImageChops
 
 # Ensure console supports UTF-8 on Windows and enable Per-Monitor DPI Awareness
@@ -65,10 +66,61 @@ def is_ltr_char(ch):
         '\u0400' <= ch <= '\u04FF'
     )
 
+def _is_strong_rtl_char(ch):
+    """Strong right-to-left letters only (format controls are excluded)."""
+    return (
+        '\u0600' <= ch <= '\u06FF' or  # Arabic / Persian
+        '\u0750' <= ch <= '\u077F' or  # Arabic Supplement
+        '\u08A0' <= ch <= '\u08FF' or  # Arabic Extended-A
+        '\uFB50' <= ch <= '\uFDFF' or  # Arabic Presentation Forms-A
+        '\uFE70' <= ch <= '\uFEFF' or  # Arabic Presentation Forms-B
+        '\u0590' <= ch <= '\u05FF'     # Hebrew
+    )
+
+
+_RTL_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_RTL_INLINE_CODE_RE = re.compile(r"``[^`\n]*``|`[^`\n]*`")
+_RTL_DISPLAY_MATH_RE = re.compile(r"\$\$.*?\$\$", re.DOTALL)
+_RTL_INLINE_MATH_RE = re.compile(r"(?<!\\)\$[^$\n]+\$")
+_RTL_LINK_TARGET_RE = re.compile(r"\]\([^)]*\)")
+_RTL_URL_RE = re.compile(r"(?:https?://|ftp://|www\.)[^\s<>()]+", re.IGNORECASE)
+_RTL_HTML_TAG_RE = re.compile(
+    r"<!--.*?-->|</?[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]*)?/?>", re.DOTALL
+)
+
+
+def _strip_directional_noise(text):
+    """Remove code, URLs, math, link targets and markup before direction voting."""
+    text = _RTL_FENCED_CODE_RE.sub(" ", text)
+    text = _RTL_INLINE_CODE_RE.sub(" ", text)
+    text = _RTL_DISPLAY_MATH_RE.sub(" ", text)
+    text = _RTL_INLINE_MATH_RE.sub(" ", text)
+    text = _RTL_LINK_TARGET_RE.sub("] ", text)
+    text = _RTL_URL_RE.sub(" ", text)
+    text = _RTL_HTML_TAG_RE.sub(" ", text)
+    return text
+
+
 def is_rtl_text(text):
+    """Decide paragraph direction by counting natural-language letters.
+
+    A single Persian word (or a stray ZWNJ) inside an English paragraph must not
+    flip the whole paragraph to RTL. Code spans, URLs, math and HTML are removed
+    first so technical identifiers do not skew the vote.
+    """
     if not text:
         return False
-    return any(is_rtl_char(ch) for ch in text)
+
+    cleaned = _strip_directional_noise(text)
+    rtl_count = 0
+    ltr_count = 0
+    for ch in cleaned:
+        if _is_strong_rtl_char(ch):
+            rtl_count += 1
+        elif is_ltr_char(ch):
+            ltr_count += 1
+
+    return rtl_count > 0 and rtl_count >= ltr_count
 
 def set_run_fonts(run, latin_font=DEFAULT_LATIN_FONT, cs_font=DEFAULT_CS_FONT, is_rtl=None):
     run.font.name = latin_font
@@ -491,6 +543,107 @@ def parse_table_alignments(sep_line, is_rtl=False):
         else:
             aligns.append(None)
     return aligns
+
+
+def _word_lock_file_paths(output_path):
+    """Return plausible sibling Word owner/lock file paths for a document.
+
+    Word normally creates ``~$<name>``, but for longer names it may replace the
+    first one or two characters of the basename with ``~$`` instead.
+    """
+    abs_path = os.path.abspath(output_path)
+    directory = os.path.dirname(abs_path) or "."
+    basename = os.path.basename(abs_path)
+    names = []
+    for shortened in (basename, basename[1:], basename[2:]):
+        candidate = "~$" + shortened
+        if shortened and candidate not in names:
+            names.append(candidate)
+    return [os.path.join(directory, name) for name in names]
+
+
+def _docx_is_locked_by_word(output_path):
+    """Detect an active Word lock by looking for its sibling owner file."""
+    return any(os.path.exists(p) for p in _word_lock_file_paths(output_path))
+
+
+def _numbered_docx_path(output_path, index):
+    stem, ext = os.path.splitext(output_path)
+    return f"{stem} ({index}){ext or '.docx'}"
+
+
+def _next_available_docx_path(output_path):
+    """Find the next free ``<stem> (n).docx`` path for a locked target."""
+    for index in range(1, 1000):
+        candidate = _numbered_docx_path(output_path, index)
+        if not os.path.exists(candidate) and not _docx_is_locked_by_word(candidate):
+            return candidate
+    raise RuntimeError(f"Could not find a free fallback filename for: {output_path}")
+
+
+def _next_numbered_docx_path_after(requested_path, current_path):
+    """Advance to the next numbered name when a numbered fallback is also locked."""
+    current_stem = os.path.splitext(current_path)[0]
+    match = re.search(r"\((\d+)\)\s*$", current_stem)
+    start_index = int(match.group(1)) + 1 if match else 1
+    for index in range(start_index, start_index + 1000):
+        candidate = _numbered_docx_path(requested_path, index)
+        if not os.path.exists(candidate) and not _docx_is_locked_by_word(candidate):
+            return candidate
+    raise RuntimeError(f"Could not find a free fallback filename for: {requested_path}")
+
+
+def _atomic_save_docx(doc_obj, target_path):
+    """Save to a temporary file in the same directory, then atomically replace."""
+    target_path = os.path.abspath(target_path)
+    directory = os.path.dirname(target_path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix=".mdconv-", suffix=".docx", dir=directory)
+    os.close(fd)
+    try:
+        doc_obj.save(temp_path)
+        os.replace(temp_path, target_path)
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+def _save_docx_with_word_fallback(doc_obj, requested_path):
+    """Atomically save DOCX, falling back to ``<stem> (1).docx`` if Word locks it."""
+    requested_path = os.path.abspath(requested_path)
+    target_path = requested_path
+
+    if _docx_is_locked_by_word(requested_path):
+        target_path = _next_available_docx_path(requested_path)
+        print(
+            f"    [Notice] Word has this file open: {os.path.basename(requested_path)}"
+        )
+        print(f"    [Notice] Saving to fallback path instead: {target_path}")
+
+    last_error = None
+    for _ in range(100):
+        try:
+            _atomic_save_docx(doc_obj, target_path)
+            if target_path != requested_path:
+                print(f"    [Notice] DOCX written to: {target_path}")
+            return target_path
+        except PermissionError as exc:
+            last_error = exc
+            fallback = _next_available_docx_path(requested_path)
+            if fallback == target_path:
+                # The numbered path itself is held/locked; advance to the next slot.
+                fallback = _next_numbered_docx_path_after(requested_path, target_path)
+            print(
+                f"    [Notice] Target DOCX is locked by Word: {os.path.basename(target_path)}"
+            )
+            print(f"    [Notice] Trying fallback path: {fallback}")
+            target_path = fallback
+
+    raise last_error or PermissionError(f"Could not save DOCX: {requested_path}")
+
 
 def parse_markdown_to_docx(md_content, output_docx_path, target="mobile", theme="graphic", mermaid_font_size=18, source_dir=None):
     doc = docx.Document()
@@ -1195,8 +1348,9 @@ def parse_markdown_to_docx(md_content, output_docx_path, target="mobile", theme=
         add_formatted_text(p, stripped, base_font=latin_font, cs_font=cs_font, base_size=Pt(11), is_rtl=is_rtl, base_dir=base_dir)
         i += 1
 
-    doc.save(output_docx_path)
-    return True
+    # Atomic save with Word-safe fallback: a sibling "~$" owner file or a
+    # PermissionError means the target is open, so write "<stem> (1).docx".
+    return _save_docx_with_word_fallback(doc, output_docx_path)
 
 def convert_docx_to_pdf_word(docx_path, pdf_path):
     """Try converting DOCX to PDF using native Word COM automation with guaranteed resource cleanup."""
@@ -1731,6 +1885,157 @@ def _render_document_title(h1_text, base_dir=None):
     dir_attr = 'dir="rtl"' if is_rtl else 'dir="ltr"'
     return f'<header class="doc-header" {dir_attr}><h1 class="document-title">{_format_html_inlines(clean_h1, base_dir)}</h1></header>'
 
+
+_PDF_MARGIN_BOX_CSS = """  @bottom-center {
+    content: counter(page) " / " counter(pages);
+    font-family: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif;
+    font-size: 8.5pt;
+    color: #64748b;
+  }"""
+
+
+def build_pdf_page_css(target_preset="mobile"):
+    """Return the Chromium ``@page`` rule for a device preset.
+
+    Margin boxes do not inherit body fonts, so ``@bottom-center`` declares its
+    own font-family explicitly.
+    """
+    if str(target_preset).lower() == "a4":
+        margins = "18mm 20mm"
+    else:  # mobile/tablet friendly (default)
+        margins = "10mm 11mm 14mm 11mm"
+    return "@page {\n  size: %s;\n  margin: %s;\n%s\n}" % (
+        "A4 portrait" if str(target_preset).lower() == "a4" else "155mm 235mm",
+        margins,
+        _PDF_MARGIN_BOX_CSS,
+    )
+
+
+# Backwards-compatible private alias used by older integrations/tests.
+_pdf_page_css = build_pdf_page_css
+
+
+def _clean_heading_for_bookmark(text):
+    """Reduce inline Markdown/HTML to the plain text that appears in the PDF."""
+    text = re.sub(r'!\[([^\]]*)\]\([^)]*\)', r'\1', text or "")
+    text = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', text)
+    text = re.sub(r'`([^`]*)`', r'\1', text)
+    text = re.sub(r'<[^>]+>', '', text)
+    text = re.sub(r'[*_~]{1,3}', '', text)
+    text = html.unescape(text)
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def _normalize_pdf_match_text(text):
+    """Normalize PDF-extracted text for tolerant, Unicode-safe heading matching."""
+    text = unicodedata.normalize("NFKC", text or "")
+    # Drop format controls such as ZWNJ/ZWJ/bidi marks, then collapse whitespace.
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def inject_pdf_bookmarks(pdf_path, headings):
+    """Inject clickable H1-H3 outline bookmarks into an existing PDF.
+
+    ``headings`` is an iterable of ``(level, title)`` pairs. Page numbers are
+    resolved by matching normalized heading text against pypdf-extracted page
+    text. If a heading cannot be found verbatim, it inherits the most recently
+    matched page so the outline stays coherent. Returns ``True`` on success and
+    ``False`` (without raising) when pypdf is unavailable or post-processing
+    fails.
+    """
+    normalized_headings = []
+    for item in headings or []:
+        try:
+            level, title = item
+            level = int(level)
+        except (TypeError, ValueError):
+            continue
+        title = _clean_heading_for_bookmark(str(title))
+        if title and 1 <= level <= 3:
+            normalized_headings.append((level, title))
+
+    if not normalized_headings:
+        return False
+
+    try:
+        from pypdf import PdfReader, PdfWriter
+    except Exception:
+        print("    [!] pypdf is not installed; skipping PDF outline bookmarks.")
+        return False
+
+    abs_pdf = os.path.abspath(pdf_path)
+    temp_pdf = None
+    try:
+        reader = PdfReader(abs_pdf)
+        page_count = len(reader.pages)
+        if page_count == 0:
+            return False
+
+        page_texts = []
+        for page in reader.pages:
+            try:
+                page_texts.append(_normalize_pdf_match_text(page.extract_text() or ""))
+            except Exception:
+                page_texts.append("")
+
+        writer = PdfWriter()
+        writer.append(reader)
+
+        last_page = 0
+        parents = {}
+        for level, title in normalized_headings:
+            target = _normalize_pdf_match_text(title)
+            matched_page = None
+            if target:
+                # Search forward from the last hit; documents are consumed in order.
+                for page_index in range(last_page, page_count):
+                    if target in page_texts[page_index]:
+                        matched_page = page_index
+                        break
+            if matched_page is None:
+                matched_page = last_page
+            else:
+                last_page = matched_page
+
+            parent = None
+            for parent_level in range(level - 1, 0, -1):
+                if parent_level in parents:
+                    parent = parents[parent_level]
+                    break
+
+            dest = writer.add_outline_item(
+                title, matched_page, parent=parent, is_open=True
+            )
+            parents[level] = dest
+            for deeper_level in [k for k in parents if k > level]:
+                del parents[deeper_level]
+
+        fd, temp_pdf = tempfile.mkstemp(
+            prefix=".mdconv-bookmarks-", suffix=".pdf", dir=os.path.dirname(abs_pdf) or "."
+        )
+        os.close(fd)
+        with open(temp_pdf, "wb") as out_file:
+            writer.write(out_file)
+        writer.close()
+        os.replace(temp_pdf, abs_pdf)
+        temp_pdf = None
+        return True
+    except Exception as exc:
+        print(f"    [!] Could not add PDF outline bookmarks: {exc}")
+        return False
+    finally:
+        if temp_pdf and os.path.exists(temp_pdf):
+            try:
+                os.remove(temp_pdf)
+            except OSError:
+                pass
+
+
+# Backwards-compatible private alias.
+_inject_pdf_bookmarks = inject_pdf_bookmarks
+
+
 def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mobile", theme="graphic", mermaid_font_size=18):
     """
     Renders high-fidelity vector PDF from Markdown using Edge/Chrome headless.
@@ -1752,13 +2057,11 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
             print("        Please close the open PDF file in your viewer and retry.")
             return False
 
-    # Configure device preset (@page and font size)
-    if target_preset == "a4":
-        page_css = "@page { size: A4 portrait; margin: 18mm 20mm; }"
-        base_font_size = "10.5pt"
-    else:  # mobile/tablet friendly (default)
-        page_css = "@page { size: 155mm 235mm; margin: 10mm 11mm 11mm 11mm; }"
-        base_font_size = "11pt"
+    # Configure device preset (@page and font size). The @page @bottom-center
+    # margin box renders "page / pages" while --no-pdf-header-footer keeps the
+    # browser's default URL/date headers suppressed.
+    page_css = build_pdf_page_css(target_preset)
+    base_font_size = "10.5pt" if target_preset == "a4" else "11pt"
 
     lines = md_content.splitlines()
     i = 0
@@ -1766,6 +2069,7 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
     html_body = []
     h1_encountered = False
     has_mermaid = False
+    pdf_headings = []
 
     while i < n:
         line = lines[i]
@@ -1893,6 +2197,7 @@ def convert_md_to_pdf_edge(md_content, pdf_path, base_dir=".", target_preset="mo
         if heading_match:
             level = len(heading_match.group(1))
             heading_text = heading_match.group(2).strip()
+            pdf_headings.append((level, heading_text))
             dir_attr = 'dir="rtl"' if is_rtl_text(heading_text) else 'dir="ltr"'
             
             if level == 1:
@@ -2577,7 +2882,11 @@ document.querySelectorAll('.katex-inline[data-math]').forEach(function(el) {
         if sys.platform.startswith('win'):
             sub_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         res = subprocess.run(cmd, **sub_kwargs)
-        return res.returncode == 0 and os.path.exists(abs_pdf)
+        pdf_ok = res.returncode == 0 and os.path.exists(abs_pdf)
+        if pdf_ok and pdf_headings:
+            # pypdf adds a clickable H1-H3 outline without Chromium's tagged-PDF bloat.
+            inject_pdf_bookmarks(abs_pdf, pdf_headings)
+        return pdf_ok
     except Exception as e:
         print(f"    [!] Headless browser PDF rendering error: {e}")
         return False
@@ -2648,12 +2957,14 @@ def convert_markdown_file(input_file, engine="graphic", target="mobile", export_
     docx_generated = False
     temp_docx_created = False
     docx_error = None
+    docx_output_path = out_docx
 
     # 1. Generate DOCX if requested. A DOCX failure must not block PDF generation.
     if export_docx:
         print(f" -> Generating DOCX ({theme_label}): {os.path.basename(out_docx)}...")
         try:
-            parse_markdown_to_docx(md_text, out_docx, target=target, theme=theme, mermaid_font_size=mermaid_font_size, source_dir=os.path.dirname(input_file))
+            written_docx = parse_markdown_to_docx(md_text, out_docx, target=target, theme=theme, mermaid_font_size=mermaid_font_size, source_dir=os.path.dirname(input_file))
+            docx_output_path = os.path.abspath(os.fspath(written_docx)) if isinstance(written_docx, (str, os.PathLike)) else out_docx
             docx_generated = True
             print("    [OK] DOCX generated successfully.")
         except Exception as exc:
@@ -2672,7 +2983,8 @@ def convert_markdown_file(input_file, engine="graphic", target="mobile", export_
             print("    [Notice] Browser headless PDF engine unavailable or failed. Attempting Word COM fallback...")
             if not docx_generated:
                 try:
-                    parse_markdown_to_docx(md_text, out_docx, target=target, theme=theme, mermaid_font_size=mermaid_font_size, source_dir=os.path.dirname(input_file))
+                    written_docx = parse_markdown_to_docx(md_text, out_docx, target=target, theme=theme, mermaid_font_size=mermaid_font_size, source_dir=os.path.dirname(input_file))
+                    docx_output_path = os.path.abspath(os.fspath(written_docx)) if isinstance(written_docx, (str, os.PathLike)) else out_docx
                     docx_generated = True
                     if not export_docx:
                         temp_docx_created = True
@@ -2680,7 +2992,7 @@ def convert_markdown_file(input_file, engine="graphic", target="mobile", export_
                     docx_error = exc
                     print(f"    [Error] DOCX fallback generation failed: {exc}")
             if docx_generated:
-                pdf_ok = convert_docx_to_pdf_word(out_docx, out_pdf)
+                pdf_ok = convert_docx_to_pdf_word(docx_output_path, out_pdf)
                 
         if pdf_ok:
             print("    [OK] PDF generated successfully.")
@@ -2691,13 +3003,13 @@ def convert_markdown_file(input_file, engine="graphic", target="mobile", export_
         raise docx_error
 
     # Cleanup temporary DOCX if user did not request DOCX output
-    if temp_docx_created and os.path.exists(out_docx):
+    if temp_docx_created and docx_output_path and os.path.exists(docx_output_path):
         try:
-            os.remove(out_docx)
+            os.remove(docx_output_path)
         except Exception:
             pass
 
-    final_docx = out_docx if (export_docx and docx_generated and os.path.exists(out_docx)) else None
+    final_docx = docx_output_path if (export_docx and docx_generated and os.path.exists(docx_output_path)) else None
     final_pdf = out_pdf if (export_pdf and pdf_ok and os.path.exists(out_pdf)) else None
     return final_docx, final_pdf
 
